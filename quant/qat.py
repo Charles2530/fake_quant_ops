@@ -314,7 +314,7 @@ def hadamard(size, device="cpu"):
     return h / math.sqrt(size)
 
 
-def paired_gemm(a, b, config, role, *, step=0, layer_id="", signs=None, transform_dtype=None, compute_dtype=None, return_operands=False):
+def paired_gemm(a, b, config, role, *, step=0, layer_id="", signs=None, transform_dtype=None, compute_dtype=None, return_operands=False, bias=None):
     """Compute A B^T, pairing transforms on the last (contracted) axis.
 
     transform_dtype is a probe-only boundary for replaying historical BF16
@@ -361,7 +361,8 @@ def paired_gemm(a, b, config, role, *, step=0, layer_id="", signs=None, transfor
             q = QUANTIZER_REGISTER[config["format"]](qspec).quantize(z.detach())
         return q + (z - z.detach())
     qa, qb = quant(a, "a"), quant(b, "b")
-    output = (qa.to(dtype) @ qb.to(dtype).T)
+    # Preserve Linear's fused bias epilogue, particularly under BF16 autocast.
+    output = F.linear(qa.to(dtype), qb.to(dtype), bias.to(dtype) if bias is not None else None)
     if correction is not None:
         output = (output.float() + correction).to(dtype)
     return (output, qa.to(dtype), qb.to(dtype)) if return_operands else output
@@ -387,15 +388,15 @@ class _BackwardQuantizedLinear(torch.autograd.Function):
                 # Preserve the old forward boundary: quantize original values
                 # in FP32, then cast operands for the autocast GEMM.
                 qx, qw = owner.act_quantizer(input).to(dtype), owner.weight_quantizer(weight).to(dtype)
-                y = F.linear(qx, qw)
+                y = F.linear(qx, qw, bias.to(dtype) if bias is not None else None)
             else:
-                y, qx, qw = paired_gemm(input, weight, owner.quant_config, "fwd", step=step, layer_id=owner.layer_id, compute_dtype=dtype, return_operands=True)
+                y, qx, qw = paired_gemm(input, weight, owner.quant_config, "fwd", step=step, layer_id=owner.layer_id, compute_dtype=dtype, return_operands=True, bias=bias)
             if owner.quant_config["backward_requant_from"] == "quantized":
                 if not owner.legacy and owner.quant_config["fwd"]["transform"] != "none":
                     raise ValueError("quantized backward replay requires fwd.transform=none")
                 x, w = qx[..., :input.shape[-1]], qw[..., :weight.shape[-1]]
             ctx.save_for_backward(x, w)
-            return y + bias.to(dtype) if bias is not None else y
+            return y
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -440,8 +441,7 @@ class QATLinear(nn.Linear):
             return F.linear(x, self.weight_quantizer(self.weight), self.bias)
         dtype = torch.get_autocast_dtype(input.device.type) if torch.is_autocast_enabled(input.device.type) else input.dtype
         with torch.autocast(input.device.type, enabled=False):
-            y = paired_gemm(input, self.weight, self.quant_config, "fwd", step=self.quantization_step, layer_id=self.layer_id, compute_dtype=dtype)
-            return y + self.bias.to(dtype) if self.bias is not None else y
+            return paired_gemm(input, self.weight, self.quant_config, "fwd", step=self.quantization_step, layer_id=self.layer_id, compute_dtype=dtype, bias=self.bias)
 
     def extra_repr(self):
         return f"{super().extra_repr()}, quant={self.quant_config}"
