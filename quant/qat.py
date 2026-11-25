@@ -213,6 +213,12 @@ def normalize_quant_config(config):
                     and weight == legacy_specs.get("act")
                     and legacy_specs.get("grad_output") in (None, weight))
         if not migrated:
+            expected_format = "mxfp4" if weight["bit"] == "mxfp4_auto" else weight["bit"]
+            defaults = dict(scale_rule="floor", rounding="nearest", transform="none", enabled=True)
+            if (result["format"] != expected_format or result["block_size"] != weight.get("group_size", _FORMATS[weight["bit"]])
+                    or result["quantize_backward"] != (legacy_specs.get("grad_output") is not None)
+                    or any(result[r] != {**defaults, **({"center": False} if r == "wgrad" else {})} for r in ("fwd", "dgrad", "wgrad"))):
+                raise ValueError("Migrate exceptional legacy operand_specs to the new format config before using GEMM policy overrides")
             result["operand_specs"] = legacy_specs
     # Validate every override even when it matches no layer.
     for patch in overrides.values():
