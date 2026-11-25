@@ -8,6 +8,8 @@ import hashlib
 import math
 import re
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 from torch import nn
@@ -246,8 +248,47 @@ def layer_config(config, name):
     return normalize_quant_config(result)
 
 
+_QUANTIZATION_CALL = ContextVar("mxfp4_quantization_call", default=None)
+_QUANTIZATION_REPLAY = ContextVar("mxfp4_quantization_replay", default=None)
+
+
+def _call_identity(global_iter, call_index=0, rank=None):
+    if rank is None:
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    identity = (global_iter, call_index, rank)
+    if any(type(value) is not int or value < 0 for value in identity):
+        raise ValueError("global_iter, call_index and rank must be nonnegative integers")
+    return identity
+
+
+@contextmanager
+def quantization_call(global_iter, call_index, rank=None):
+    """Scope one logical student forward; checkpoint replay is not a new call.
+
+    Tag checkpoint inputs through saved-tensor hooks, so unpack restores the
+    identity before any block replay (including nonlinearities before the
+    first QATLinear backward). The tag stores only three Python integers.
+    No global RNG state or module counters are changed by this scope.
+    """
+    token = _QUANTIZATION_CALL.set(_call_identity(global_iter, call_index, rank))
+    identity = _QUANTIZATION_CALL.get()
+    def pack(tensor):
+        return tensor.detach(), identity
+    def unpack(saved):
+        tensor, saved_identity = saved
+        _QUANTIZATION_REPLAY.set((torch._C._current_graph_task_id(), saved_identity))
+        return tensor
+    try:
+        with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+            yield
+    finally:
+        _QUANTIZATION_CALL.reset(token)
+
+
 def deterministic_seed(seed, step, layer_id, role, operand=""):
-    text = repr((seed, step, layer_id, role, operand)).encode()
+    identity = _call_identity(step) if type(step) is int else _call_identity(*step)
+    # Configured seed and operand namespace supplement the required identity.
+    text = repr((seed, *identity, layer_id, role, operand)).encode()
     return int.from_bytes(hashlib.sha256(text).digest()[:8], "little") % (2**63 - 1)
 
 
@@ -345,7 +386,12 @@ def paired_gemm(a, b, config, role, *, step=0, layer_id="", signs=None, transfor
     a, b = F.pad(a, (0, pad)), F.pad(b, (0, pad))
     if size > 1:
         if signs is None:
-            gen = _generator(a.device, deterministic_seed(config["seed"], step, layer_id, role, "rht"))
+            # Preserve the pre-call-index RHT schedule. Only SR gains the
+            # call/rank namespaces; no-grad rollouts retain their old signs.
+            rotation_step = step if type(step) is int else step[0]
+            rotation_key = repr((config["seed"], rotation_step, layer_id, role, "rht")).encode()
+            rotation_seed = int.from_bytes(hashlib.sha256(rotation_key).digest()[:8], "little") % (2**63 - 1)
+            gen = _generator(a.device, rotation_seed)
             signs = torch.randint(2, (k + pad,), device=a.device, generator=gen).float() * 2 - 1
         if signs.shape != (k + pad,):
             raise ValueError("RHT signs must cover the padded contraction axis")
@@ -427,6 +473,7 @@ class QATLinear(nn.Linear):
         self.weight, self.bias = linear.weight, linear.bias
         self.quant_config = layer_config(quant_config, layer_id)
         self.layer_id, self.quantization_step = layer_id, 0
+        self.quantization_call_index, self.quantization_rank = 0, None
         self.quantization_enabled = True
         self.legacy = "operand_specs" in self.quant_config
         if self.legacy:
@@ -439,32 +486,38 @@ class QATLinear(nn.Linear):
     def forward(self, input):
         if not self.quantization_enabled:
             return F.linear(input, self.weight, self.bias)
+        identity = _QUANTIZATION_CALL.get()
+        replay = _QUANTIZATION_REPLAY.get()
+        graph_task = torch._C._current_graph_task_id()
+        if graph_task >= 0 and replay is not None and replay[0] == graph_task:
+            identity = replay[1]
+        if identity is None:
+            identity = _call_identity(self.quantization_step, self.quantization_call_index, self.quantization_rank)
         backward = self.grad_output_quantizer is not None if self.legacy else self.quant_config["quantize_backward"]
         if backward:
-            return _BackwardQuantizedLinear.apply(input, self.weight, self.bias, self, self.quantization_step)
+            return _BackwardQuantizedLinear.apply(input, self.weight, self.bias, self, identity)
         if self.legacy:
             x = self.act_quantizer(input) if self.act_quantizer else input
             return F.linear(x, self.weight_quantizer(self.weight), self.bias)
         dtype = torch.get_autocast_dtype(input.device.type) if torch.is_autocast_enabled(input.device.type) else input.dtype
         with torch.autocast(input.device.type, enabled=False):
-            return paired_gemm(input, self.weight, self.quant_config, "fwd", step=self.quantization_step, layer_id=self.layer_id, compute_dtype=dtype, bias=self.bias)
+            return paired_gemm(input, self.weight, self.quant_config, "fwd", step=identity, layer_id=self.layer_id, compute_dtype=dtype, bias=self.bias)
 
     def extra_repr(self):
         return f"{super().extra_repr()}, quant={self.quant_config}"
 
 
-def set_quantization_step(model, step):
-    """Call once before a step, never between forward and checkpoint recompute.
+def set_quantization_step(model, step, call_index=0, rank=None):
+    """Explicit caller API; step is the resumed global iteration.
 
-    Use the same step on all ranks. The forward snapshots it for backward;
-    layer/role/operand seeds do not consume the global RNG. Accumulation
-    microsteps may use a unique integer step if fresh SR draws are desired.
+    Multiple forwards per iteration need distinct call_index values. DMD
+    uses quantization_call scopes, which also protect delayed checkpoint
+    replay. This setter remains available to simple standalone callers.
     """
-    if type(step) is not int or step < 0:
-        raise ValueError("quantization step must be a nonnegative integer")
+    identity = _call_identity(step, call_index, rank)
     for module in model.modules():
         if isinstance(module, QATLinear):
-            module.quantization_step = step
+            module.quantization_step, module.quantization_call_index, module.quantization_rank = identity
 
 
 def replace_blocks_linear(model, quant_config, block_paths=None):
