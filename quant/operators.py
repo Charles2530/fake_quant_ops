@@ -71,6 +71,11 @@ def _convert_format_to_internal(forward_format):
     return format_mapping.get(forward_format, forward_format)
 
 class QuantDequantTensorWithBackward(torch.autograd.Function):
+    """Deprecated tensor STE; use quant.qat.QATLinear for training.
+
+    Last-axis gradient blocking here does not implement the token contraction
+    axis of WGRAD. Retained only for compatibility with old callers.
+    """
     @staticmethod
     def forward(ctx, tensor, forward_format='mxfp8_e4m3', forward_minus_exp=None, backward_minus_exp=None,
                 backward_quantize=True, backward_format='mxfp8_e4m3', name=None):
@@ -85,13 +90,13 @@ class QuantDequantTensorWithBackward(torch.autograd.Function):
             # Convert format name from external API to internal format
             internal_format = _convert_format_to_internal(forward_format)
             tensor_temp = _quantize_mx(
-                tensor_temp.detach(),
+                tensor_temp.detach().float(),
                 scale_bits,
                 internal_format,
                 shared_exp_method="max",
                 axes=-1,
                 # adaptive block size
-                block_size=32 if forward_format in ['mxfp8_e4m3', 'mxfp8_e5m2'] else 16,
+                block_size=32,
                 round="nearest",
                 flush_fp32_subnorms=False,
                 minus_exp=forward_minus_exp
@@ -114,7 +119,7 @@ class QuantDequantTensorWithBackward(torch.autograd.Function):
         ctx.name = name # 保存 name
         
         # STE: 允许梯度流回原 tensor，但使用量化后的值进行计算
-        final_tensor = tensor + (tensor_temp - tensor.detach())
+        final_tensor = tensor + (tensor_temp.to(tensor.dtype) - tensor.detach())
         return final_tensor
     
     @staticmethod
@@ -130,13 +135,13 @@ class QuantDequantTensorWithBackward(torch.autograd.Function):
                 # Convert format name from external API to internal format
                 internal_format = _convert_format_to_internal(ctx.backward_format)
                 grad_temp = _quantize_mx(
-                    grad_temp.detach(),
+                    grad_temp.detach().float(),
                     scale_bits,
                     internal_format,
                     shared_exp_method="max",
                     axes=-1,
                     # adaptive block size
-                    block_size=32 if ctx.backward_format in ['mxfp8_e4m3', 'mxfp8_e5m2'] else 16,
+                    block_size=32,
                     round="nearest",
                     flush_fp32_subnorms=False,
                     minus_exp=ctx.backward_minus_exp
@@ -152,7 +157,7 @@ class QuantDequantTensorWithBackward(torch.autograd.Function):
             else:
                 raise ValueError(f"Unsupported backward format: {ctx.backward_format}")
             # STE: 允许梯度继续传播，但使用量化后的值
-            grad_input = grad_output + (grad_temp - grad_output.detach())
+            grad_input = grad_output + (grad_temp.to(grad_output.dtype) - grad_output.detach())
             
             return grad_input, None, None, None, None, None, None
         else:
