@@ -347,7 +347,7 @@ def quantize_mxfp4(x, block_size=32, scale_rule="floor", rounding="nearest", *, 
     elif scale_rule == "das":
         candidates = [exponent, exponent + 1]
         errors = torch.stack([(_fp4_nearest(blocks, e)[0] - blocks).square().sum(-1) for e in candidates])
-        indices = errors[1] < errors[0]
+        indices = (errors[1] < errors[0]).unsqueeze(-1)
         exponent = torch.where(indices, candidates[1], candidates[0])
     elif scale_rule in {"mse_search", "legacy_auto"}:
         # Floor wins ties, then floor-1, then floor+1.
