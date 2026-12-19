@@ -77,7 +77,7 @@ __global__ void quantize_fp(const T* __restrict__ x,T* __restrict__ y,int64_t n,
   float code=native_code(coarse?z[j]*.5f:z[j]);
   y[first+j]=write<T>(__fmul_rn(code,selected));
  }
- if(!(threadIdx.x&(LANES-1))){if(scales)scales[block]=e+(int)coarse;}
+ if(!(threadIdx.x&(LANES-1))){if(scales)scales[block]=peak==0.f?0:e+(int)coarse;}
 }
 template<typename T>int invoke(const void*x,void*y,int64_t n,int mode,cudaStream_t stream,int*scales){
  int grid=(n/ELEMENTS+THREADS-1)/THREADS;
