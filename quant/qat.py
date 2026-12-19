@@ -95,7 +95,7 @@ class MXFP4AutoFakeQuantizer(MXFP4FakeQuantizer):
 
 QUANTIZER_REGISTER["mxfp4_b16"] = MXFP4FakeQuantizer
 _FORMATS = {"mxfp4": 32, "mxfp4_auto": 32, "mxfp4_b16": 16, "nvfp4": 16, "int4": 32}
-_RULES = {"floor", "floor_plus1", "uos", "oas", "mse_search"}
+_RULES = {"floor", "floor_plus1", "uos", "oas", "mse_search", "das"}
 
 
 def normalize_quant_config(config):
@@ -179,8 +179,14 @@ def normalize_quant_config(config):
         spec = {**dict(scale_rule="floor", rounding="nearest", transform="none", enabled=True), **spec}
         if role == "wgrad":
             spec.setdefault("center", False)
-        if spec["scale_rule"] not in _RULES or spec["rounding"] not in {"nearest", "stochastic"} or spec["transform"] not in {"none", "rht32", "rht128"}:
+        if spec["scale_rule"] not in _RULES or spec["rounding"] not in {"nearest", "stochastic", "ef_uos", "uos_rne"} or spec["transform"] not in {"none", "rht32", "rht128"}:
             raise ValueError(f"Invalid quant.{role} policy")
+        if spec["scale_rule"] == "das" and (fmt != "mxfp4" or size != 32 or spec["rounding"] != "nearest" or spec["transform"] != "none"):
+            raise ValueError("DAS requires MXFP4 B32 nearest rounding without a transform")
+        if spec["rounding"] in {"ef_uos", "uos_rne"} and (role != "wgrad" or fmt != "mxfp4" or size != 32 or spec["scale_rule"] != "uos" or spec["transform"] != "none" or spec.get("center", False)):
+            raise ValueError("EF-UOS requires uncentered MXFP4 B32 WGRAD with UOS scale and no transform")
+        if spec["scale_rule"] == "das" and spec["rounding"] in {"ef_uos", "uos_rne"}:
+            raise ValueError("DAS and EF-UOS are independent scale/rounding policies")
         if role == "fwd" and spec["rounding"] == "stochastic":
             raise ValueError("Stochastic rounding is forbidden in fwd")
         if type(spec["enabled"]) is not bool or type(spec.get("center", False)) is not bool or (role != "wgrad" and "center" in spec):
@@ -188,6 +194,9 @@ def normalize_quant_config(config):
         if fmt in {"int4", "nvfp4"} and (spec["scale_rule"] != "floor" or spec["rounding"] != "nearest"):
             raise ValueError("INT4/NVFP4 currently support only their legacy nearest scale rule")
         result[role] = spec
+    if (any(result[r]["scale_rule"] == "das" for r in ("fwd", "dgrad", "wgrad"))
+            and any(result[r]["rounding"] in {"ef_uos", "uos_rne"} for r in ("fwd", "dgrad", "wgrad"))):
+        raise ValueError("DAS and EF-UOS must be configured as separate experiments")
     source = config.get("backward_requant_from", "raw")
     if source not in {"raw", "quantized"}:
         raise ValueError("backward_requant_from must be raw or quantized")
@@ -316,6 +325,13 @@ def quantize_mxfp4(x, block_size=32, scale_rule="floor", rounding="nearest", *, 
     """
     if block_size not in (16, 32) or scale_rule not in _RULES | {"legacy_auto"} or rounding not in {"nearest", "stochastic"}:
         raise ValueError("Invalid MXFP4 quantization policy")
+    if scale_rule == "das":
+        if block_size != 32 or rounding != "nearest":
+            raise ValueError("DAS requires MXFP4 B32 nearest rounding")
+        if x.is_cuda:
+            from .ops.mxfp4_das import quantize_mxfp4_das
+
+            return quantize_mxfp4_das(x, return_scale=return_scale)
     shape, dtype = x.shape, x.dtype
     pad = -shape[-1] % block_size
     blocks = F.pad(x.detach().float(), (0, pad)).reshape(-1, block_size)
@@ -328,6 +344,11 @@ def quantize_mxfp4(x, block_size=32, scale_rule="floor", rounding="nearest", *, 
         exponent = exponent + (log - log.floor() > threshold)
     elif scale_rule == "floor_plus1":
         exponent = exponent + 1
+    elif scale_rule == "das":
+        candidates = [exponent, exponent + 1]
+        errors = torch.stack([(_fp4_nearest(blocks, e)[0] - blocks).square().sum(-1) for e in candidates])
+        indices = errors[1] < errors[0]
+        exponent = torch.where(indices, candidates[1], candidates[0])
     elif scale_rule in {"mse_search", "legacy_auto"}:
         # Floor wins ties, then floor-1, then floor+1.
         candidates = [exponent, exponent - 1]
@@ -412,7 +433,12 @@ def paired_gemm(a, b, config, role, *, step=0, layer_id="", signs=None, transfor
             qspec = dict(bit=config["format"], granularity="per_group", group_size=config["block_size"])
             q = QUANTIZER_REGISTER[config["format"]](qspec).quantize(z.detach())
         return q + (z - z.detach())
-    qa, qb = quant(a, "a"), quant(b, "b")
+    if spec["enabled"] and spec["rounding"] in {"ef_uos", "uos_rne"}:
+        from .ops.ef_uos import quantize_wgrad
+
+        qa, qb = quantize_wgrad(a, b, valid_k=k, feedback=spec["rounding"] == "ef_uos")
+    else:
+        qa, qb = quant(a, "a"), quant(b, "b")
     # Preserve Linear's fused bias epilogue, particularly under BF16 autocast.
     output = F.linear(qa.to(dtype), qb.to(dtype), bias.to(dtype) if bias is not None else None)
     if correction is not None:

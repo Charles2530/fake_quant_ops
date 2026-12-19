@@ -2,6 +2,26 @@
 
 一个高性能的深度学习量化操作库，支持多种量化格式（MXFP、HiFP等），提供CPU、GPU和NPU加速实现。
 
+## MXFP4 QAT policies
+
+`quant.qat.QATLinear` accepts per-GEMM policies. The default `scale_rule="floor"` and `rounding="nearest"` retain the existing OCP E2M1 B32/E8M0 fake-quant path and its project rounding and exponent bounds. These are BF16/FP16/FP32 fake-quant tensors used by the caller's GEMM, not packed FP4 operands.
+
+On CUDA, `scale_rule="das"` selects the lower actual block SSE between the OCP scale and twice that scale. It is restricted to MXFP4 B32, nearest rounding, and no transform. Its kernel supports FP32, BF16, and FP16 inputs, including non-finite blocks, exponent limits, subnormal scales, and partial final blocks. The build is lazy and requires the local CUDA toolkit. CPU calls use the two-candidate reference implementation. With ordinary rounding, DAS cannot have greater per-block SSE than either candidate, including the OCP/UOS scale choices.
+
+`rounding="ef_uos"` is a separate WGRAD-only option: it applies error feedback to the gradient operand, while the activation operand estimates one global through-origin coefficient from within-B32 adjacent products. It requires uncentered MXFP4 B32, `scale_rule="uos"`, and no transform. The coefficient is a least-squares ratio, not an unconditional Pearson correlation. Carry starts at zero for each B32 block and is clipped to `[-1, 1]`. DAS and EF-UOS cannot be enabled in the same quantization configuration; the DAS SSE guarantee does not cover feedback rounding.
+
+```python
+quant = {
+    "format": "mxfp4",
+    "block_size": 32,
+    "fwd": {"scale_rule": "das", "rounding": "nearest"},
+    "dgrad": {"scale_rule": "das", "rounding": "nearest"},
+    "wgrad": {"scale_rule": "das", "rounding": "nearest"},
+}
+```
+
+For the separate EF-UOS experiment, set only `wgrad` to `{"scale_rule": "uos", "rounding": "ef_uos"}` and leave the other GEMM roles on their desired ordinary-rounding policies.
+
 ## 📋 目录
 
 - [功能特性](#功能特性)
