@@ -179,14 +179,14 @@ def normalize_quant_config(config):
         spec = {**dict(scale_rule="floor", rounding="nearest", transform="none", enabled=True), **spec}
         if role == "wgrad":
             spec.setdefault("center", False)
-        if spec["scale_rule"] not in _RULES or spec["rounding"] not in {"nearest", "stochastic", "ef_uos", "uos_rne"} or spec["transform"] not in {"none", "rht32", "rht128"}:
+        if spec["scale_rule"] not in _RULES or spec["rounding"] not in {"nearest", "stochastic", "ef", "ef_uos", "uos_rne"} or spec["transform"] not in {"none", "rht32", "rht128"}:
             raise ValueError(f"Invalid quant.{role} policy")
-        if spec["scale_rule"] == "das" and (fmt != "mxfp4" or size != 32 or spec["rounding"] != "nearest" or spec["transform"] != "none"):
-            raise ValueError("DAS requires MXFP4 B32 nearest rounding without a transform")
-        if spec["rounding"] in {"ef_uos", "uos_rne"} and (role != "wgrad" or fmt != "mxfp4" or size != 32 or spec["scale_rule"] != "uos" or spec["transform"] != "none" or spec.get("center", False)):
-            raise ValueError("EF-UOS requires uncentered MXFP4 B32 WGRAD with UOS scale and no transform")
-        if spec["scale_rule"] == "das" and spec["rounding"] in {"ef_uos", "uos_rne"}:
-            raise ValueError("DAS and EF-UOS are independent scale/rounding policies")
+        if spec["scale_rule"] == "das" and (fmt != "mxfp4" or size != 32 or spec["rounding"] not in {"nearest", "ef"} or spec["transform"] != "none"):
+            raise ValueError("DAS requires MXFP4 B32 nearest or EF rounding without a transform")
+        if spec["rounding"] in {"ef", "ef_uos", "uos_rne"} and (role != "wgrad" or fmt != "mxfp4" or size != 32 or spec["transform"] != "none" or spec.get("center", False)):
+            raise ValueError("Error feedback requires uncentered MXFP4 B32 WGRAD with no transform")
+        if spec["rounding"] == "ef_uos" and spec["scale_rule"] != "uos":
+            raise ValueError("ef_uos compatibility mode requires scale_rule=uos")
         if role == "fwd" and spec["rounding"] == "stochastic":
             raise ValueError("Stochastic rounding is forbidden in fwd")
         if type(spec["enabled"]) is not bool or type(spec.get("center", False)) is not bool or (role != "wgrad" and "center" in spec):
@@ -194,9 +194,6 @@ def normalize_quant_config(config):
         if fmt in {"int4", "nvfp4"} and (spec["scale_rule"] != "floor" or spec["rounding"] != "nearest"):
             raise ValueError("INT4/NVFP4 currently support only their legacy nearest scale rule")
         result[role] = spec
-    if (any(result[r]["scale_rule"] == "das" for r in ("fwd", "dgrad", "wgrad"))
-            and any(result[r]["rounding"] in {"ef_uos", "uos_rne"} for r in ("fwd", "dgrad", "wgrad"))):
-        raise ValueError("DAS and EF-UOS must be configured as separate experiments")
     source = config.get("backward_requant_from", "raw")
     if source not in {"raw", "quantized"}:
         raise ValueError("backward_requant_from must be raw or quantized")
@@ -433,10 +430,16 @@ def paired_gemm(a, b, config, role, *, step=0, layer_id="", signs=None, transfor
             qspec = dict(bit=config["format"], granularity="per_group", group_size=config["block_size"])
             q = QUANTIZER_REGISTER[config["format"]](qspec).quantize(z.detach())
         return q + (z - z.detach())
-    if spec["enabled"] and spec["rounding"] in {"ef_uos", "uos_rne"}:
+    if spec["enabled"] and spec["rounding"] in {"ef", "ef_uos", "uos_rne"}:
         from .ops.ef_uos import quantize_wgrad
 
-        qa, qb = quantize_wgrad(a, b, valid_k=k, feedback=spec["rounding"] == "ef_uos")
+        qa, qb = quantize_wgrad(
+            a,
+            b,
+            valid_k=k,
+            scale_rule=spec["scale_rule"],
+            rounding=spec["rounding"],
+        )
     else:
         qa, qb = quant(a, "a"), quant(b, "b")
     # Preserve Linear's fused bias epilogue, particularly under BF16 autocast.
