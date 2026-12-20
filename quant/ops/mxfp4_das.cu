@@ -39,8 +39,18 @@ __device__ __forceinline__ void store_pack(T* dst, const Pack<T>& data) {
   for (int j = 0; j < ELEMENTS; ++j) dst[j] = data.values[j];
 }
 
+template <typename T>
 __device__ __forceinline__ float native_code(float z) {
   const float a = fabsf(z);
+  if constexpr (!std::is_same_v<T, float>) {
+    // Move the 0.5-spaced subnormal interval into [1, 2). For a 16-bit
+    // source this preserves every midpoint. Add half a step, then keep
+    // the exponent and the leading mantissa bit (E2M1, ties away).
+    const float offset = a < 1.f ? 1.f : 0.f;
+    const unsigned bits = __float_as_uint(a + offset);
+    const float rounded = __uint_as_float((bits + 0x00200000u) & 0xffc00000u) - offset;
+    return z == 0.f ? 0.f : copysignf(fminf(6.f, rounded), z);
+  }
   const float step = a < 2.f ? .5f : (a < 4.f ? 1.f : 2.f);
   const float inverse_step = a < 2.f ? 2.f : (a < 4.f ? 1.f : .5f);
   const float rounded = floorf(__fadd_rn(__fmul_rn(a, inverse_step), .5f));
@@ -48,8 +58,14 @@ __device__ __forceinline__ float native_code(float z) {
   return z == 0.f ? 0.f : copysignf(value, z);
 }
 
-__device__ __forceinline__ double score(float z) {
+template <typename T>
+__device__ __forceinline__ float score(float z) {
   const float u = fabsf(z);
+  if constexpr (!std::is_same_v<T, float>) {
+    // Both triangles can be folded exactly on the BF16/FP16 input grid.
+    const float cost = fmaxf(0.f, .25f - fabsf(fabsf(u - 1.f) - .5f));
+    return __fmaf_rn(-4.f, fmaxf(0.f, u - 7.f), cost);
+  }
   // The nonzero costs are exact FP32 differences on [0.25, 0.75],
   // [1.25, 1.75] and [7, 8]. Widen before summing across the block.
   const float cost = fmaxf(0.f, .25f - fabsf(u - .5f))
@@ -93,8 +109,12 @@ __global__ void quantize_fp(const T* __restrict__ x, T* __restrict__ y, int64_t 
     return;
   }
 
-  // Preserve the project's FP32 log2 rounding near powers of two.
-  const int e = max(-127, int(floorf(log2f(fmaxf(peak, FLT_MIN)))) - 2);
+  // Only FP32 inputs can be close enough to a power of two for log2f
+  // rounding to change the exponent. Subnormal peaks clamp to e = -127.
+  constexpr bool fp32 = std::is_same_v<T, float>;
+  const int peak_exp = fp32 ? int(floorf(log2f(fmaxf(peak, FLT_MIN))))
+                            : int(__float_as_uint(peak) >> 23) - 127;
+  const int e = max(-127, peak_exp - 2);
   // exp2f(-127) can miss by one subnormal ULP. Construct both powers
   // exactly. For -127 <= e <= 126, the reciprocal is always normal.
   const float s = e == -127 ? 0x1p-127f : __int_as_float((e + 127) << 23);
@@ -111,8 +131,8 @@ __global__ void quantize_fp(const T* __restrict__ x, T* __restrict__ y, int64_t 
     #pragma unroll
     for (int j = 0; j < ELEMENTS; ++j) {
       const float coarse_z = __fmul_rn(values[j], inv_s * .5f);
-      fine_values[j] = T(__fmul_rn(native_code(z[j]), s));
-      coarse_values[j] = T(__fmul_rn(native_code(coarse_z), 2.f * s));
+      fine_values[j] = T(__fmul_rn(native_code<T>(z[j]), s));
+      coarse_values[j] = T(__fmul_rn(native_code<T>(coarse_z), 2.f * s));
       const double fine_error = double(values[j]) - float(fine_values[j]);
       const double coarse_error = double(values[j]) - float(coarse_values[j]);
       fine_sse += fine_error * fine_error;
@@ -131,21 +151,29 @@ __global__ void quantize_fp(const T* __restrict__ x, T* __restrict__ y, int64_t 
     }
   } else {
     if constexpr (MODE == DAS) {
-      double diff = 0.;
-      #pragma unroll
-      for (int j = 0; j < ELEMENTS; ++j) diff += score(z[j]);
-      #pragma unroll
-      for (int d = LANES / 2; d; d >>= 1) {
-        diff += __shfl_xor_sync(mask, diff, d, LANES);
-      }
-      // At the top exponent a peak >= 7s would encode as 8s and overflow.
+      // A 16-bit block can benefit only above 7s, where 8s must fit.
+      // FP32 also needs the two rounding corrections in score().
       constexpr int limit = std::is_same<T, __half>::value ? 13 : 125;
-      coarse = diff < 0. && (e < limit || (e == limit && peak < 7.f * s));
+      if (fp32 || (peak > 7.f * s && e < limit)) {
+        // For 16-bit inputs each score is a multiple of 2^-12 with
+        // magnitude <= 4. Even 32 terms need at most 2^19 grid steps.
+        std::conditional_t<fp32, double, float> diff = 0;
+        #pragma unroll
+        for (int j = 0; j < ELEMENTS; ++j) diff += score<T>(z[j]);
+        #pragma unroll
+        for (int d = LANES / 2; d; d >>= 1) {
+          diff += __shfl_xor_sync(mask, diff, d, LANES);
+        }
+        coarse = diff < 0;
+        if constexpr (fp32) {
+          coarse = coarse && (e < limit || (e == limit && peak < 7.f * s));
+        }
+      }
     }
     const float selected = coarse ? 2.f * s : s;
     #pragma unroll
     for (int j = 0; j < ELEMENTS; ++j) {
-      const float code = native_code(coarse ? z[j] * .5f : z[j]);
+      const float code = native_code<T>(coarse ? z[j] * .5f : z[j]);
       output.values[j] = T(__fmul_rn(code, selected));
     }
   }
