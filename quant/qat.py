@@ -15,6 +15,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .ops.mxfp4_das import _qdq_nearest, quantize_mxfp4_cuda, quantize_mxfp4_python
+
 
 class _Registry(dict):
     def __call__(self, name):
@@ -95,7 +97,7 @@ class MXFP4AutoFakeQuantizer(MXFP4FakeQuantizer):
 
 QUANTIZER_REGISTER["mxfp4_b16"] = MXFP4FakeQuantizer
 _FORMATS = {"mxfp4": 32, "mxfp4_auto": 32, "mxfp4_b16": 16, "nvfp4": 16, "int4": 32}
-_RULES = {"floor", "floor_plus1", "uos", "oas", "mse_search", "das"}
+_RULES = {"floor", "floor_plus1", "uos", "oas", "mse_search", "das", "naive"}
 
 
 def normalize_quant_config(config):
@@ -183,6 +185,10 @@ def normalize_quant_config(config):
             raise ValueError(f"Invalid quant.{role} policy")
         if spec["scale_rule"] == "das" and (fmt != "mxfp4" or size != 32 or spec["rounding"] not in {"nearest", "ef"} or spec["transform"] != "none"):
             raise ValueError("DAS requires MXFP4 B32 nearest or EF rounding without a transform")
+        if spec["scale_rule"] == "naive" and (
+            fmt != "mxfp4" or size != 32 or spec["rounding"] != "nearest" or spec["transform"] != "none"
+        ):
+            raise ValueError("Direct MSE requires MXFP4 B32 nearest rounding without a transform")
         if spec["rounding"] in {"ef", "ef_uos", "uos_rne"} and (role != "wgrad" or fmt != "mxfp4" or size != 32 or spec["transform"] != "none" or spec.get("center", False)):
             raise ValueError("Error feedback requires uncentered MXFP4 B32 WGRAD with no transform")
         if spec["rounding"] == "ef_uos" and spec["scale_rule"] != "uos":
@@ -303,14 +309,9 @@ def _generator(device, seed):
 
 
 def _fp4_nearest(blocks, exponent):
-    scale = torch.exp2((exponent - 2).clamp_min(-127))
+    scale = 2.0 ** (exponent - 2).clamp_min(-127)
     scale = torch.where(exponent - 2 > 127, float("nan"), scale)
-    z = blocks / scale
-    a = z.abs()
-    # Half-S nearest is ties away from zero, not torch.round's ties to even.
-    step = torch.where(a < 2, .5, torch.where(a < 4, 1., 2.))
-    q = (a / step + .5).floor().mul(step).clamp_max(6) * z.sign()
-    return q * scale, scale
+    return _qdq_nearest(blocks / scale, scale), scale
 
 
 def quantize_mxfp4(x, block_size=32, scale_rule="floor", rounding="nearest", *, generator=None, return_scale=False):
@@ -322,13 +323,11 @@ def quantize_mxfp4(x, block_size=32, scale_rule="floor", rounding="nearest", *, 
     """
     if block_size not in (16, 32) or scale_rule not in _RULES | {"legacy_auto"} or rounding not in {"nearest", "stochastic"}:
         raise ValueError("Invalid MXFP4 quantization policy")
-    if scale_rule == "das":
+    if scale_rule in {"das", "naive"}:
         if block_size != 32 or rounding != "nearest":
-            raise ValueError("DAS requires MXFP4 B32 nearest rounding")
-        if x.is_cuda:
-            from .ops.mxfp4_das import quantize_mxfp4_das
-
-            return quantize_mxfp4_das(x, return_scale=return_scale)
+            raise ValueError(f"{scale_rule} requires MXFP4 B32 nearest rounding")
+        qdq = quantize_mxfp4_cuda if x.is_cuda else quantize_mxfp4_python
+        return qdq(x, scale_rule=scale_rule, return_scale=return_scale)
     shape, dtype = x.shape, x.dtype
     pad = -shape[-1] % block_size
     blocks = F.pad(x.detach().float(), (0, pad)).reshape(-1, block_size)
@@ -341,11 +340,6 @@ def quantize_mxfp4(x, block_size=32, scale_rule="floor", rounding="nearest", *, 
         exponent = exponent + (log - log.floor() > threshold)
     elif scale_rule == "floor_plus1":
         exponent = exponent + 1
-    elif scale_rule == "das":
-        candidates = [exponent, exponent + 1]
-        errors = torch.stack([(_fp4_nearest(blocks, e)[0] - blocks).square().sum(-1) for e in candidates])
-        indices = (errors[1] < errors[0]).unsqueeze(-1)
-        exponent = torch.where(indices, candidates[1], candidates[0])
     elif scale_rule in {"mse_search", "legacy_auto"}:
         # Floor wins ties, then floor-1, then floor+1.
         candidates = [exponent, exponent - 1]

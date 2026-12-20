@@ -1,4 +1,4 @@
-"""CUDA MXFP4 B32 fake quantization with the exact two-scale DAS choice."""
+"""PyTorch and CUDA MXFP4 B32 fake quantization with nearest rounding."""
 import ctypes
 from functools import lru_cache
 import hashlib
@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 
 _DTYPES = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
+_MODES = {"floor": 0, "das": 1, "naive": 2}
 
 
 @lru_cache(maxsize=1)
@@ -45,39 +46,114 @@ def _library():
     return function
 
 
-def quantize_mxfp4_cuda(x, *, scale_rule="floor", axis=-1, return_scale=False):
-    """Run CUDA OCP (`floor`) or DAS QDQ in the input dtype without host sync.
-
-    Supports FP32, BF16 and FP16. The selected scale is returned when asked;
-    a non-finite block reports a NaN scale, matching its all-NaN output.
-    """
-    if not x.is_cuda or x.dtype not in _DTYPES:
-        raise TypeError("MXFP4 CUDA QDQ expects a CUDA FP32, BF16, or FP16 tensor")
-    if scale_rule not in {"floor", "das"}:
-        raise ValueError("CUDA MXFP4 QDQ supports only OCP floor and DAS")
-    if x.ndim == 0:
-        raise ValueError("DAS requires a tensor with a quantization axis")
-    axis %= x.ndim
+def _padded_rows(x, scale_rule, axis):
+    if x.dtype not in _DTYPES:
+        raise TypeError("MXFP4 QDQ expects an FP32, BF16, or FP16 tensor")
+    if scale_rule not in _MODES:
+        raise ValueError("MXFP4 QDQ supports floor, das, and naive")
+    if not -x.ndim <= axis < x.ndim:
+        raise ValueError(f"Invalid quantization axis {axis} for a {x.ndim}-D tensor")
     moved = x.detach().movedim(axis, -1)
-    valid_k = moved.shape[-1]
-    padding = -valid_k % 32
+    padding = -moved.shape[-1] % 32
     if padding:
         moved = F.pad(moved, (0, padding))
-    moved = moved.contiguous()
+    return moved.contiguous()
+
+
+def _qdq_nearest(z, scale):
+    # Match the project's nearest rounding: exact ties go away from zero.
+    a = z.abs()
+    step = torch.where(a < 2, .5, torch.where(a < 4, 1., 2.))
+    code = (a / step + .5).floor().mul(step).clamp_max(6) * z.sign()
+    return code * scale
+
+
+def _das_score_sum(normalized):
+    """Compute (SSE(2s) - SSE(s)) / s**2 without materializing both candidates."""
+    z = normalized.abs()
+    # Keep the two triangles separate so the distances are exact in FP32.
+    cost = (0.25 - (z - 0.5).abs()).clamp_min(0) + (0.25 - (z - 1.5).abs()).clamp_min(0)
+    gain = 4.0 * (z - 7.0).clamp_min(0)
+    # FP32 addition of 0.5 rounds up at the predecessors of 0.25 and 0.5.
+    # Mirror score() in the CUDA kernel at those two representable inputs.
+    cost = torch.where(z == 0.25 - 2.0**-26, z - 0.25, cost)
+    cost = torch.where(z == 0.5 - 2.0**-25, 0.75 - z, cost)
+    return (cost - gain).sum(dim=-1, keepdim=True, dtype=torch.float64)
+
+
+@lru_cache(maxsize=1)
+def _compiled_score():
+    return torch.compile(_das_score_sum, dynamic=True, fullgraph=True)
+
+
+def quantize_mxfp4_python(x, *, scale_rule="floor", axis=-1, return_scale=False, compile_score=False):
+    """Run B32 QDQ on CPU or GPU using PyTorch operations.
+
+    'floor' uses the OCP scale s. 'das' evaluates a block score and encodes
+    once. 'naive' compares both reconstructed candidates using FP64 MSE.
+    Both retain s on ties. Set compile_score=True to fuse the DAS reduction.
+    Scales have the quantization axis last, with one FP32 value per block.
+    """
+    moved = _padded_rows(x, scale_rule, axis)
+    blocks = moved.reshape(-1, 32).float()
+    peak = blocks.abs().amax(-1, keepdim=True)
+    exponent = peak.clamp_min(torch.finfo(torch.float32).tiny).log2().floor() - 2
+    # Match _quantize_mx at the subnormal scale 2**-127 on CUDA.
+    scale = 2.0 ** exponent.clamp_min(-127)
+    scale = torch.where(torch.isfinite(peak), scale, float("nan"))
+    normalized = blocks / scale
+
+    if scale_rule == "naive":
+        fine = _qdq_nearest(normalized, scale).to(x.dtype)
+        coarse = _qdq_nearest(normalized * 0.5, scale * 2).to(x.dtype)
+        source = blocks.double()
+        fine_mse = (source - fine).square().mean(-1, keepdim=True)
+        coarse_mse = (source - coarse).square().mean(-1, keepdim=True)
+        choose_coarse = coarse_mse < fine_mse
+        output = torch.where(choose_coarse, coarse, fine)
+        if return_scale:
+            scale = torch.where(choose_coarse, scale * 2, scale)
+    else:
+        if scale_rule == "das":
+            score = _compiled_score() if compile_score else _das_score_sum
+            # At the top exponent, a peak >= 7s would round to 8s and overflow.
+            limit = 13 if x.dtype == torch.float16 else 125
+            fits = (exponent < limit) | ((exponent == limit) & (peak < 7 * scale))
+            choose_coarse = (score(normalized) < 0) & fits
+            scale = torch.where(choose_coarse, scale * 2, scale)
+            normalized = torch.where(choose_coarse, normalized * 0.5, normalized)
+        output = _qdq_nearest(normalized, scale).to(x.dtype)
+
+    result = output.reshape_as(moved)[..., :x.shape[axis]].movedim(-1, axis)
+    if not return_scale:
+        return result
+    scale = torch.where(peak == 0, 1.0, scale)
+    return result, scale.reshape(*moved.shape[:-1], moved.shape[-1] // 32)
+
+
+def quantize_mxfp4_cuda(x, *, scale_rule="floor", axis=-1, return_scale=False):
+    """Run fused OCP floor, DAS, or direct two-scale MSE ('naive') QDQ.
+
+    Supports FP32, BF16 and FP16. Zero blocks report unit scale. Blocks
+    containing non-finite inputs report NaN scale and all-NaN output.
+    """
+    if not x.is_cuda:
+        raise TypeError("MXFP4 CUDA QDQ expects a CUDA tensor")
+    moved = _padded_rows(x, scale_rule, axis)
     output = torch.empty_like(moved)
     scale_codes = torch.empty(moved.numel() // 32, dtype=torch.int32, device=x.device) if return_scale else None
     with torch.cuda.device(x.device):
         status = _library()(
-            moved.data_ptr(), output.data_ptr(), moved.numel(), int(scale_rule == "das"), _DTYPES[x.dtype],
+            moved.data_ptr(), output.data_ptr(), moved.numel(), _MODES[scale_rule], _DTYPES[x.dtype],
             torch.cuda.current_stream(x.device).cuda_stream,
             scale_codes.data_ptr() if scale_codes is not None else None,
         )
     if status:
-        raise RuntimeError(f"DAS CUDA launch failed with CUDA error {status}")
-    result = output[..., :valid_k].movedim(-1, axis)
+        raise RuntimeError(f"MXFP4 CUDA launch failed with CUDA error {status}")
+    result = output[..., :x.shape[axis]].movedim(-1, axis)
     if not return_scale:
         return result
-    scales = torch.exp2(scale_codes.float())
+    scales = 2.0 ** scale_codes.float()
     scales = torch.where(scale_codes == 128, torch.full_like(scales, float("nan")), scales)
     scales = scales.reshape(*moved.shape[:-1], moved.shape[-1] // 32)
     return result, scales
@@ -85,3 +161,8 @@ def quantize_mxfp4_cuda(x, *, scale_rule="floor", axis=-1, return_scale=False):
 
 def quantize_mxfp4_das(x, *, axis=-1, return_scale=False):
     return quantize_mxfp4_cuda(x, scale_rule="das", axis=axis, return_scale=return_scale)
+
+
+def quantize_mxfp4_naive_mse(x, *, axis=-1, return_scale=False):
+    """Quantize both OCP candidate scales and return the lower-MSE result."""
+    return quantize_mxfp4_cuda(x, scale_rule="naive", axis=axis, return_scale=return_scale)
