@@ -328,6 +328,10 @@ def quantize_mxfp4(x, block_size=32, scale_rule="floor", rounding="nearest", *, 
             raise ValueError(f"{scale_rule} requires MXFP4 B32 nearest rounding")
         qdq = quantize_mxfp4_cuda if x.is_cuda else quantize_mxfp4_python
         return qdq(x, scale_rule=scale_rule, return_scale=return_scale)
+    if scale_rule == "floor" and block_size == 32 and rounding == "nearest" and x.is_cuda:
+        # Keep the OCP scale rule, but use the same fused native kernel as DAS.
+        # CPU, B16 and non-nearest reference paths retain the existing semantics.
+        return quantize_mxfp4_cuda(x, scale_rule="floor", return_scale=return_scale)
     shape, dtype = x.shape, x.dtype
     pad = -shape[-1] % block_size
     blocks = F.pad(x.detach().float(), (0, pad)).reshape(-1, block_size)
