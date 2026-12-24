@@ -3,12 +3,11 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cstdint>
-#include <cfloat>
 #include <cmath>
 #include <type_traits>
 
 namespace {
-constexpr int LANES = 4, ELEMENTS = 8, THREADS = 256;
+constexpr int LANES = 4, ELEMENTS = 8;
 enum ScaleRule { OCP_FLOOR = 0, DAS = 1, DIRECT_MSE = 2, DAS_OPT = 3 };
 
 // Four lanes process one B32. A contiguous slice may start at a nonzero
@@ -39,32 +38,25 @@ __device__ __forceinline__ void store_pack(T* dst, const Pack<T>& data) {
   for (int j = 0; j < ELEMENTS; ++j) dst[j] = data.values[j];
 }
 
-template <typename T, bool opt = false>
+template <typename T>
 __device__ __forceinline__ float native_code(float z) {
   const float a = fabsf(z);
-  if constexpr (opt && std::is_same_v<T, float>) {
+  if constexpr (std::is_same_v<T, float>) {
     // Above 1, round directly to the leading mantissa bit. Below 1,
     // retain the project's FP32 half-step rounding, including its ties.
     const unsigned bits = (__float_as_uint(a) + 0x00200000u) & 0xffc00000u;
     const float small = floorf(__fmaf_rn(2.f, a, .5f)) * .5f;
     const float rounded = a < 1.f ? small : fminf(6.f, __uint_as_float(bits));
     return z == 0.f ? 0.f : copysignf(rounded, z);
-  }
-  if constexpr (!std::is_same_v<T, float>) {
+  } else {
     // Move the 0.5-spaced subnormal interval into [1, 2). For a 16-bit
     // source this preserves every midpoint. Add half a step, then keep
     // the exponent and the leading mantissa bit (E2M1, ties away).
     const float offset = a < 1.f ? 1.f : 0.f;
     const unsigned bits = __float_as_uint(a + offset);
     const float rounded = __uint_as_float((bits + 0x00200000u) & 0xffc00000u) - offset;
-    if constexpr (opt) return copysignf(fminf(6.f, rounded), z);
-    return z == 0.f ? 0.f : copysignf(fminf(6.f, rounded), z);
+    return copysignf(fminf(6.f, rounded), z);
   }
-  const float step = a < 2.f ? .5f : (a < 4.f ? 1.f : 2.f);
-  const float inverse_step = a < 2.f ? 2.f : (a < 4.f ? 1.f : .5f);
-  const float rounded = floorf(__fadd_rn(__fmul_rn(a, inverse_step), .5f));
-  const float value = fminf(6.f, rounded * step);
-  return z == 0.f ? 0.f : copysignf(value, z);
 }
 
 template <typename T>
@@ -88,11 +80,16 @@ __device__ __forceinline__ float score(float z) {
 
 template <typename T>
 __device__ __forceinline__ auto block_score(const float (&z)[ELEMENTS], unsigned mask, float factor = 1.f) {
-  // On the 16-bit grid the 32 terms are multiples of 2^-12 with
-  // magnitude < 8. Widen FP32 scores before the reduction.
-  std::conditional_t<std::is_same_v<T, float>, double, float> diff = 0;
+  // The 16-bit grid gives multiples of 2^-12 with magnitude < 8.
+  // Independent partial sums are exact in FP32. Widen for FP32 inputs.
+  using Acc = std::conditional_t<std::is_same_v<T, float>, double, float>;
+  Acc even = 0, odd = 0;
   #pragma unroll
-  for (int j = 0; j < ELEMENTS; ++j) diff += score<T>(z[j] * factor);
+  for (int j = 0; j < ELEMENTS; j += 2) {
+    even += score<T>(z[j] * factor);
+    odd += score<T>(z[j + 1] * factor);
+  }
+  Acc diff = even + odd;
   #pragma unroll
   for (int d = LANES / 2; d; d >>= 1) {
     diff += __shfl_xor_sync(mask, diff, d, LANES);
@@ -111,35 +108,20 @@ __global__ void quantize_fp(const T* __restrict__ x, T* __restrict__ y, int64_t 
   const bool leader = (threadIdx.x % LANES) == 0;
   const Pack<T> input = load_pack(x + first);
   Pack<T> output;
-  float values[ELEMENTS], peak = 0.f;
-  unsigned nonfinite = 0;
+  float values[ELEMENTS];
+  // Unsigned IEEE magnitudes order Inf and NaN above every finite input.
+  // One max reduction finds the block peak and detects nonfinite blocks.
   unsigned peak_bits = 0;
   #pragma unroll
   for (int j = 0; j < ELEMENTS; ++j) {
     values[j] = float(input.values[j]);
-    if constexpr (MODE == DAS_OPT) {
-      // Unsigned IEEE magnitudes order Inf and NaN above every finite
-      // input. One max reduction therefore also detects nonfinite blocks.
-      peak_bits = max(peak_bits, __float_as_uint(values[j]) & 0x7fffffffu);
-    } else {
-      peak = fmaxf(peak, fabsf(values[j]));
-      nonfinite |= !isfinite(values[j]);
-    }
+    peak_bits = max(peak_bits, __float_as_uint(values[j]) & 0x7fffffffu);
   }
   #pragma unroll
   for (int d = LANES / 2; d; d >>= 1) {
-    if constexpr (MODE == DAS_OPT) {
-      peak_bits = max(peak_bits, __shfl_xor_sync(mask, peak_bits, d, LANES));
-    } else {
-      peak = fmaxf(peak, __shfl_xor_sync(mask, peak, d, LANES));
-      nonfinite |= __shfl_xor_sync(mask, nonfinite, d, LANES);
-    }
+    peak_bits = max(peak_bits, __shfl_xor_sync(mask, peak_bits, d, LANES));
   }
-  if constexpr (MODE == DAS_OPT) {
-    peak = __uint_as_float(peak_bits);
-    nonfinite = peak_bits >= 0x7f800000u;
-  }
-  if (nonfinite) {
+  if (peak_bits >= 0x7f800000u) {
     #pragma unroll
     for (int j = 0; j < ELEMENTS; ++j) output.values[j] = T(NAN);
     store_pack(y + first, output);
@@ -147,12 +129,11 @@ __global__ void quantize_fp(const T* __restrict__ x, T* __restrict__ y, int64_t 
     return;
   }
 
-  // Only FP32 inputs can be close enough to a power of two for log2f
-  // rounding to change the exponent. Subnormal peaks clamp to e = -127.
+  // Read the exponent exactly even just below powers of two. Subnormal
+  // peaks clamp to the minimum E8M0 scale.
   constexpr bool fp32 = std::is_same_v<T, float>;
-  const int peak_exp = fp32 && MODE != DAS_OPT
-      ? int(floorf(log2f(fmaxf(peak, FLT_MIN))))
-      : int(__float_as_uint(peak) >> 23) - 127;
+  const float peak = __uint_as_float(peak_bits);
+  const int peak_exp = int(peak_bits >> 23) - 127;
   // The other 31 elements can save at most 31/16 at half scale.
   // Only 2*m-7 < 31/16 permits a strict improvement. Start at the
   // finer candidate so the same normalization and score serve both pairs.
@@ -229,7 +210,7 @@ __global__ void quantize_fp(const T* __restrict__ x, T* __restrict__ y, int64_t 
     const float adjust = shift == 2 ? .25f : (shift ? .5f : 1.f);
     #pragma unroll
     for (int j = 0; j < ELEMENTS; ++j) {
-      const float code = native_code<T, MODE == DAS_OPT>(z[j] * adjust);
+      const float code = native_code<T>(z[j] * adjust);
       output.values[j] = T(__fmul_rn(code, selected));
     }
   }
@@ -239,17 +220,19 @@ __global__ void quantize_fp(const T* __restrict__ x, T* __restrict__ y, int64_t 
 
 template <typename T>
 int invoke(const void* x, void* y, int64_t n, int mode, cudaStream_t stream, int* scales) {
-  const int grid = (n / ELEMENTS + THREADS - 1) / THREADS;
+  // H100 sweeps favor smaller CTAs for large weight and activation tensors.
+  const int threads = n >= (1 << 22) ? 64 : 256;
+  const int grid = (n / ELEMENTS + threads - 1) / threads;
   const auto* input = static_cast<const T*>(x);
   auto* output = static_cast<T*>(y);
   if (mode == OCP_FLOOR) {
-    quantize_fp<T, OCP_FLOOR><<<grid, THREADS, 0, stream>>>(input, output, n, scales);
+    quantize_fp<T, OCP_FLOOR><<<grid, threads, 0, stream>>>(input, output, n, scales);
   } else if (mode == DAS) {
-    quantize_fp<T, DAS><<<grid, THREADS, 0, stream>>>(input, output, n, scales);
+    quantize_fp<T, DAS><<<grid, threads, 0, stream>>>(input, output, n, scales);
   } else if (mode == DAS_OPT) {
-    quantize_fp<T, DAS_OPT><<<grid, THREADS, 0, stream>>>(input, output, n, scales);
+    quantize_fp<T, DAS_OPT><<<grid, threads, 0, stream>>>(input, output, n, scales);
   } else if (mode == DIRECT_MSE) {
-    quantize_fp<T, DIRECT_MSE><<<grid, THREADS, 0, stream>>>(input, output, n, scales);
+    quantize_fp<T, DIRECT_MSE><<<grid, threads, 0, stream>>>(input, output, n, scales);
   } else {
     return cudaErrorInvalidValue;
   }

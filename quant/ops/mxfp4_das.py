@@ -106,11 +106,9 @@ def quantize_mxfp4_python(x, *, scale_rule="floor", axis=-1, return_scale=False,
     moved = _padded_rows(x, scale_rule, axis)
     blocks = moved.reshape(-1, 32).float()
     peak = blocks.abs().amax(-1, keepdim=True)
-    if scale_rule == "das-opt":
-        # Avoid rounding log2 up just below powers of two.
-        exponent = (peak.view(torch.int32) >> 23) - 129
-    else:
-        exponent = peak.clamp_min(torch.finfo(torch.float32).tiny).log2().floor() - 2
+    # Use the same OCP base for every candidate set, including the FP32
+    # value immediately below a power of two where log2 can round up.
+    exponent = (peak.view(torch.int32) >> 23) - 129
     # Match _quantize_mx at the subnormal scale 2**-127 on CUDA.
     scale = 2.0 ** exponent.clamp_min(-127).float()
     scale = torch.where(torch.isfinite(peak), scale, float("nan"))
@@ -127,33 +125,31 @@ def quantize_mxfp4_python(x, *, scale_rule="floor", axis=-1, return_scale=False,
         if return_scale:
             scale = torch.where(choose_coarse, scale * 2, scale)
     else:
-        if scale_rule == "das-opt":
+        if scale_rule in ("das", "das-opt"):
+            score = _das_score_sum if x.dtype == torch.float32 else _das_score_sum_16
+            if compile_score:
+                score = _compiled_score(score)
+            limit = 13 if x.dtype == torch.float16 else 125
+            # Only the FP32 rounding correction can favor doubling below 7s.
+            fits = exponent < limit
             if x.dtype == torch.float32:
+                fits = fits | (peak < 7 * scale)
+            if scale_rule == "das":
+                factor = torch.where(fits & (score(normalized) < 0), 2., 1.)
+            elif x.dtype == torch.float32:
                 # The predecessor of 0.25 can favor 2s even below 7s.
                 # Compare both gains in units of s**2, including ties.
-                score = _compiled_score() if compile_score else _das_score_sum
                 upper, lower = score(torch.stack((normalized, 2 * normalized))).unbind()
-                fits = (exponent < 125) | (peak < 7 * scale)
                 half = (exponent > -127) & (lower > 0) & (lower >= -4 * upper)
                 factor = torch.where(half, .5, torch.where(fits & (upper < 0), 2., 1.))
             else:
                 # At most one adjacent pair can improve upon the base.
                 low = (exponent > -127) & (peak < 4.46875 * scale)
-                limit = 13 if x.dtype == torch.float16 else 125
-                score = _compiled_score(_das_score_sum_16) if compile_score else _das_score_sum_16
                 diff = score(normalized * torch.where(low, 2., 1.))
-                double = ~low & (exponent < limit) & (diff < 0)
+                double = ~low & fits & (diff < 0)
                 factor = torch.where(low & (diff > 0), .5, torch.where(double, 2., 1.))
             scale = scale * factor
             normalized = blocks / scale
-        elif scale_rule == "das":
-            score = _compiled_score() if compile_score else _das_score_sum
-            # At the top exponent, a peak >= 7s would round to 8s and overflow.
-            limit = 13 if x.dtype == torch.float16 else 125
-            fits = (exponent < limit) | ((exponent == limit) & (peak < 7 * scale))
-            choose_coarse = (score(normalized) < 0) & fits
-            scale = torch.where(choose_coarse, scale * 2, scale)
-            normalized = torch.where(choose_coarse, normalized * 0.5, normalized)
         output = _qdq_nearest(normalized, scale).to(x.dtype)
 
     result = output.reshape_as(moved)[..., :x.shape[axis]].movedim(-1, axis)
