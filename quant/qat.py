@@ -97,7 +97,7 @@ class MXFP4AutoFakeQuantizer(MXFP4FakeQuantizer):
 
 QUANTIZER_REGISTER["mxfp4_b16"] = MXFP4FakeQuantizer
 _FORMATS = {"mxfp4": 32, "mxfp4_auto": 32, "mxfp4_b16": 16, "nvfp4": 16, "int4": 32}
-_RULES = {"floor", "floor_plus1", "uos", "oas", "mse_search", "das", "naive"}
+_RULES = {"floor", "floor_plus1", "uos", "oas", "mse_search", "das", "das-opt", "naive"}
 
 
 def normalize_quant_config(config):
@@ -185,10 +185,11 @@ def normalize_quant_config(config):
             raise ValueError(f"Invalid quant.{role} policy")
         if spec["scale_rule"] == "das" and (fmt != "mxfp4" or size != 32 or spec["rounding"] not in {"nearest", "ef"} or spec["transform"] != "none"):
             raise ValueError("DAS requires MXFP4 B32 nearest or EF rounding without a transform")
-        if spec["scale_rule"] == "naive" and (
+        if spec["scale_rule"] in {"naive", "das-opt"} and (
             fmt != "mxfp4" or size != 32 or spec["rounding"] != "nearest" or spec["transform"] != "none"
         ):
-            raise ValueError("Direct MSE requires MXFP4 B32 nearest rounding without a transform")
+            name = "Direct MSE" if spec["scale_rule"] == "naive" else "DAS-opt"
+            raise ValueError(f"{name} requires MXFP4 B32 nearest rounding without a transform")
         if spec["rounding"] in {"ef", "ef_uos", "uos_rne"} and (role != "wgrad" or fmt != "mxfp4" or size != 32 or spec["transform"] != "none" or spec.get("center", False)):
             raise ValueError("Error feedback requires uncentered MXFP4 B32 WGRAD with no transform")
         if spec["rounding"] == "ef_uos" and spec["scale_rule"] != "uos":
@@ -323,7 +324,7 @@ def quantize_mxfp4(x, block_size=32, scale_rule="floor", rounding="nearest", *, 
     """
     if block_size not in (16, 32) or scale_rule not in _RULES | {"legacy_auto"} or rounding not in {"nearest", "stochastic"}:
         raise ValueError("Invalid MXFP4 quantization policy")
-    if scale_rule in {"das", "naive"}:
+    if scale_rule in {"das", "das-opt", "naive"}:
         if block_size != 32 or rounding != "nearest":
             raise ValueError(f"{scale_rule} requires MXFP4 B32 nearest rounding")
         qdq = quantize_mxfp4_cuda if x.is_cuda else quantize_mxfp4_python
@@ -422,8 +423,10 @@ def paired_gemm(a, b, config, role, *, step=0, layer_id="", signs=None, transfor
         if not spec["enabled"]:
             return z
         if config["format"].startswith("mxfp4"):
-            q = quantize_mxfp4(z, config["block_size"], spec["scale_rule"], spec["rounding"],
-                              generator=_generator(z.device, deterministic_seed(config["seed"], step, layer_id, role, operand)))
+            generator = None
+            if spec["rounding"] == "stochastic":
+                generator = _generator(z.device, deterministic_seed(config["seed"], step, layer_id, role, operand))
+            q = quantize_mxfp4(z, config["block_size"], spec["scale_rule"], spec["rounding"], generator=generator)
         else:
             qspec = dict(bit=config["format"], granularity="per_group", group_size=config["block_size"])
             q = QUANTIZER_REGISTER[config["format"]](qspec).quantize(z.detach())

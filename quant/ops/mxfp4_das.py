@@ -11,7 +11,7 @@ import torch.nn.functional as F
 
 
 _DTYPES = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
-_MODES = {"floor": 0, "das": 1, "naive": 2}
+_MODES = {"floor": 0, "das": 1, "naive": 2, "das-opt": 3}
 
 
 @lru_cache(maxsize=1)
@@ -50,7 +50,7 @@ def _padded_rows(x, scale_rule, axis):
     if x.dtype not in _DTYPES:
         raise TypeError("MXFP4 QDQ expects an FP32, BF16, or FP16 tensor")
     if scale_rule not in _MODES:
-        raise ValueError("MXFP4 QDQ supports floor, das, and naive")
+        raise ValueError("MXFP4 QDQ supports floor, das, das-opt, and naive")
     if not -x.ndim <= axis < x.ndim:
         raise ValueError(f"Invalid quantization axis {axis} for a {x.ndim}-D tensor")
     moved = x.detach().movedim(axis, -1)
@@ -81,9 +81,17 @@ def _das_score_sum(normalized):
     return (cost - gain).sum(dim=-1, keepdim=True, dtype=torch.float64)
 
 
-@lru_cache(maxsize=1)
-def _compiled_score():
-    return torch.compile(_das_score_sum, dynamic=True, fullgraph=True)
+def _das_score_sum_16(normalized):
+    # Both triangles fold exactly for FP16/BF16 inputs. The 32 terms
+    # have at most 12 fractional bits and sum exactly in FP32.
+    z = normalized.abs()
+    cost = (0.25 - ((z - 1).abs() - 0.5).abs()).clamp_min(0)
+    return (cost - 4 * (z - 7).clamp_min(0)).sum(-1, keepdim=True)
+
+
+@lru_cache(maxsize=2)
+def _compiled_score(score=_das_score_sum):
+    return torch.compile(score, dynamic=True, fullgraph=True)
 
 
 def quantize_mxfp4_python(x, *, scale_rule="floor", axis=-1, return_scale=False, compile_score=False):
@@ -91,15 +99,20 @@ def quantize_mxfp4_python(x, *, scale_rule="floor", axis=-1, return_scale=False,
 
     'floor' uses the OCP scale s. 'das' evaluates a block score and encodes
     once. 'naive' compares both reconstructed candidates using FP64 MSE.
-    Both retain s on ties. Set compile_score=True to fuse the DAS reduction.
+    'das-opt' also considers s/2. Ties retain s. Set compile_score=True
+    to fuse the DAS reduction.
     Scales have the quantization axis last, with one FP32 value per block.
     """
     moved = _padded_rows(x, scale_rule, axis)
     blocks = moved.reshape(-1, 32).float()
     peak = blocks.abs().amax(-1, keepdim=True)
-    exponent = peak.clamp_min(torch.finfo(torch.float32).tiny).log2().floor() - 2
+    if scale_rule == "das-opt":
+        # Avoid rounding log2 up just below powers of two.
+        exponent = (peak.view(torch.int32) >> 23) - 129
+    else:
+        exponent = peak.clamp_min(torch.finfo(torch.float32).tiny).log2().floor() - 2
     # Match _quantize_mx at the subnormal scale 2**-127 on CUDA.
-    scale = 2.0 ** exponent.clamp_min(-127)
+    scale = 2.0 ** exponent.clamp_min(-127).float()
     scale = torch.where(torch.isfinite(peak), scale, float("nan"))
     normalized = blocks / scale
 
@@ -114,7 +127,26 @@ def quantize_mxfp4_python(x, *, scale_rule="floor", axis=-1, return_scale=False,
         if return_scale:
             scale = torch.where(choose_coarse, scale * 2, scale)
     else:
-        if scale_rule == "das":
+        if scale_rule == "das-opt":
+            if x.dtype == torch.float32:
+                # The predecessor of 0.25 can favor 2s even below 7s.
+                # Compare both gains in units of s**2, including ties.
+                score = _compiled_score() if compile_score else _das_score_sum
+                upper, lower = score(torch.stack((normalized, 2 * normalized))).unbind()
+                fits = (exponent < 125) | (peak < 7 * scale)
+                half = (exponent > -127) & (lower > 0) & (lower >= -4 * upper)
+                factor = torch.where(half, .5, torch.where(fits & (upper < 0), 2., 1.))
+            else:
+                # At most one adjacent pair can improve upon the base.
+                low = (exponent > -127) & (peak < 4.46875 * scale)
+                limit = 13 if x.dtype == torch.float16 else 125
+                score = _compiled_score(_das_score_sum_16) if compile_score else _das_score_sum_16
+                diff = score(normalized * torch.where(low, 2., 1.))
+                double = ~low & (exponent < limit) & (diff < 0)
+                factor = torch.where(low & (diff > 0), .5, torch.where(double, 2., 1.))
+            scale = scale * factor
+            normalized = blocks / scale
+        elif scale_rule == "das":
             score = _compiled_score() if compile_score else _das_score_sum
             # At the top exponent, a peak >= 7s would round to 8s and overflow.
             limit = 13 if x.dtype == torch.float16 else 125
@@ -132,7 +164,7 @@ def quantize_mxfp4_python(x, *, scale_rule="floor", axis=-1, return_scale=False,
 
 
 def quantize_mxfp4_cuda(x, *, scale_rule="floor", axis=-1, return_scale=False):
-    """Run fused OCP floor, DAS, or direct two-scale MSE ('naive') QDQ.
+    """Run fused OCP floor, DAS, three-scale das-opt, or two-scale naive QDQ.
 
     Supports FP32, BF16 and FP16. Zero blocks report unit scale. Blocks
     containing non-finite inputs report NaN scale and all-NaN output.
