@@ -1,7 +1,7 @@
 """Shared fake-quantized Linear for LLM and diffusion QAT.
 
-Quantization and paired transforms use FP32; GEMMs use the caller's compute
- dtype (these are simulations, not native MXFP4 kernels).
+CUDA MXFP4 QDQ can read BF16 directly and compute in FP32.
+GEMMs use the caller's compute dtype.
 """
 import copy
 import hashlib
@@ -390,7 +390,17 @@ def paired_gemm(a, b, config, role, *, step=0, layer_id="", signs=None, transfor
     adtype, bdtype = a.dtype, b.dtype
     dtype = compute_dtype or adtype
     k = a.shape[-1]
-    a, b = a.float(), b.float()
+    # The custom backward handles gradients itself. Ordinary autograd still needs STE.
+    native_qdq = (
+        a.is_cuda and b.is_cuda and not torch.is_grad_enabled()
+        and config["format"] == "mxfp4" and config["block_size"] == 32
+        and spec["enabled"] and spec["rounding"] == "nearest"
+        and spec["scale_rule"] in {"floor", "das", "das-opt", "naive"}
+        and spec["transform"] == "none" and not spec.get("center")
+        and adtype in (torch.bfloat16, torch.float32) and bdtype in (torch.bfloat16, torch.float32)
+    )
+    if not native_qdq:
+        a, b = a.float(), b.float()
     correction = None
     # Center before padding; otherwise short last blocks change the mean.
     if spec.get("center", False):
@@ -400,7 +410,8 @@ def paired_gemm(a, b, config, role, *, step=0, layer_id="", signs=None, transfor
     size = int(spec["transform"][3:]) if spec["transform"] != "none" else 1
     multiple = math.lcm(config["block_size"], size)
     pad = -k % multiple
-    a, b = F.pad(a, (0, pad)), F.pad(b, (0, pad))
+    if pad:
+        a, b = F.pad(a, (0, pad)), F.pad(b, (0, pad))
     if size > 1:
         if signs is None:
             # Preserve the pre-call-index RHT schedule. Only SR gains the
@@ -430,7 +441,7 @@ def paired_gemm(a, b, config, role, *, step=0, layer_id="", signs=None, transfor
         else:
             qspec = dict(bit=config["format"], granularity="per_group", group_size=config["block_size"])
             q = QUANTIZER_REGISTER[config["format"]](qspec).quantize(z.detach())
-        return q + (z - z.detach())
+        return q if native_qdq else q + (z - z.detach())
     if spec["enabled"] and spec["rounding"] in {"ef", "ef_uos", "uos_rne"}:
         from .ops.ef_uos import quantize_wgrad
 
@@ -444,10 +455,11 @@ def paired_gemm(a, b, config, role, *, step=0, layer_id="", signs=None, transfor
     else:
         qa, qb = quant(a, "a"), quant(b, "b")
     # Preserve Linear's fused bias epilogue, particularly under BF16 autocast.
-    output = F.linear(qa.to(dtype), qb.to(dtype), bias.to(dtype) if bias is not None else None)
+    qa, qb = qa.to(dtype), qb.to(dtype)
+    output = F.linear(qa, qb, bias.to(dtype) if bias is not None else None)
     if correction is not None:
         output = (output.float() + correction).to(dtype)
-    return (output, qa.to(dtype), qb.to(dtype)) if return_operands else output
+    return (output, qa, qb) if return_operands else output
 
 
 def _quantize_k(x, quantizer):
