@@ -1,44 +1,62 @@
-"""PyTorch and CUDA MXFP4 B32 fake quantization with nearest rounding."""
+"""MXFP4 B32 QDQ and the shared CUDA extension loader."""
 import ctypes
-from functools import lru_cache
 import hashlib
 import os
-from pathlib import Path
 import subprocess
+from functools import lru_cache
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-
 
 _DTYPES = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
 _MODES = {"floor": 0, "das": 1, "naive": 2, "das-opt": 3}
 
 
-@lru_cache(maxsize=1)
-def _library():
+def _build_cuda(name, arch, flags=(), dependencies=(), link=()):
+    from filelock import FileLock
     from torch.utils.cpp_extension import CUDA_HOME, get_default_build_root
 
     if CUDA_HOME is None:
         raise RuntimeError("DAS CUDA requires a CUDA toolkit")
-    source = Path(__file__).with_name("mxfp4_das.cu")
-    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
-    capability = torch.cuda.get_device_capability()
-    root = Path(get_default_build_root()) / f"fake_quant_ops_mxfp4_das_{source_hash}_sm{capability[0]}{capability[1]}"
+    source = Path(__file__).parent / (name + ".cu")
+    name = source.stem
+    nvcc = Path(CUDA_HOME) / "bin/nvcc"
+    digest = hashlib.sha256(source.read_bytes())
+    digest.update(str((flags, link, nvcc, nvcc.stat().st_mtime_ns)).encode())
+    for path in dependencies:
+        digest.update(path.read_bytes())
+    cache = Path(os.environ.get("TORCH_EXTENSIONS_DIR") or get_default_build_root())
+    root = cache / f"fake_quant_ops_{name}_{digest.hexdigest()[:16]}_sm{arch}"
     root.mkdir(parents=True, exist_ok=True)
-    library = root / "qdq.so"
-    if not library.exists():
-        temporary = root / f"qdq.{os.getpid()}.tmp.so"
+    library = root / f"{name}.so"
+    if library.is_file():
+        return library
+
+    # Ranks can share a cold cache on their first distributed forward.
+    with FileLock(str(library) + ".lock"):
+        if library.is_file():
+            return library
+        temporary = root / f"{name}.{os.getpid()}.tmp.so"
         command = [
-            str(Path(CUDA_HOME) / "bin/nvcc"), "-std=c++17", "-O3", "--ftz=false", "--fmad=false",
-            f"-arch=sm_{capability[0]}{capability[1]}", "-shared", "-Xcompiler", "-fPIC",
-            str(source), "-o", str(temporary),
+            str(nvcc), "-std=c++17", "-O3", "--ftz=false", "--fmad=false",
+            f"-arch=sm_{arch}", *flags, "-shared", "-Xcompiler", "-fPIC",
+            str(source), *link, "-o", str(temporary),
         ]
         try:
             subprocess.run(command, check=True, capture_output=True, text=True)
             os.replace(temporary, library)
         except subprocess.CalledProcessError as error:
+            raise RuntimeError(f"{name} CUDA compilation failed:\n{error.stderr}") from error
+        finally:
             temporary.unlink(missing_ok=True)
-            raise RuntimeError(f"DAS CUDA compilation failed:\n{error.stderr}") from error
+    return library
+
+
+@lru_cache(maxsize=1)
+def _library():
+    major, minor = torch.cuda.get_device_capability()
+    library = _build_cuda("mxfp4_das", f"{major}{minor}")
     function = ctypes.CDLL(str(library)).mxfp4_fp_qdq
     pointer = ctypes.c_void_p
     function.argtypes = [pointer, pointer, ctypes.c_int64, ctypes.c_int, ctypes.c_int, pointer, pointer]

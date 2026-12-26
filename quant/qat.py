@@ -1,11 +1,8 @@
-"""Shared fake-quantized Linear for LLM and diffusion QAT.
-
-CUDA MXFP4 QDQ can read BF16 directly and compute in FP32.
-GEMMs use the caller's compute dtype.
-"""
+"""Shared Linear for fake-quantized and packed MXFP4 training."""
 import copy
 import hashlib
 import math
+import os
 import re
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -163,7 +160,7 @@ def normalize_quant_config(config):
             "quantize_backward": result.get("grad_output") is not None,
             **{k: v for k, v in config.items() if k in common},
         }
-    allowed = {"format", "block_size", "fwd", "dgrad", "wgrad", "quantize_backward"} | common
+    allowed = {"backend", "format", "block_size", "fwd", "dgrad", "wgrad", "quantize_backward"} | common
     if set(config) - allowed or config.get("format") not in {"mxfp4", "mxfp4_b16", "nvfp4", "int4"}:
         raise ValueError("Invalid per-GEMM quant format or fields")
     fmt = config["format"]
@@ -174,6 +171,21 @@ def normalize_quant_config(config):
     if type(backward) is not bool:
         raise ValueError("quantize_backward must be a boolean")
     result = dict(format=fmt, block_size=size, quantize_backward=backward)
+    # Half-S builds per-GEMM policies internally. Explicit policy settings
+    # take precedence over a process-wide choice for MXFP4 projections.
+    default_backend = "fake"
+    if fmt == "mxfp4" and legacy_specs is None:
+        default_backend = os.getenv("FAKE_QUANT_OPS_MXFP4_BACKEND", "fake")
+    backend = config.get("backend", default_backend)
+    if backend not in ("real", "fake"):
+        raise ValueError("quant.backend must be 'real' or 'fake'")
+    if fmt == "mxfp4" or "backend" in config:
+        result["backend"] = backend
+    if backend == "real" and (
+        fmt != "mxfp4" or size != 32 or legacy_specs is not None or not backward
+        or config.get("backward_requant_from", "raw") != "raw"
+    ):
+        raise ValueError("Real MXFP4 requires per-GEMM B32 policies, quantize_backward=true and raw backward inputs")
     for role in ("fwd", "dgrad", "wgrad"):
         spec = config.get(role, {})
         if not isinstance(spec, Mapping) or set(spec) - {"scale_rule", "rounding", "transform", "center", "enabled"}:
@@ -200,6 +212,11 @@ def normalize_quant_config(config):
             raise ValueError("center is a WGRAD-only boolean; enabled must be boolean")
         if fmt in {"int4", "nvfp4"} and (spec["scale_rule"] != "floor" or spec["rounding"] != "nearest"):
             raise ValueError("INT4/NVFP4 currently support only their legacy nearest scale rule")
+        if backend == "real" and spec["enabled"] and (
+            spec["scale_rule"] not in {"floor", "das", "das-opt", "naive"}
+            or spec["rounding"] != "nearest" or spec["transform"] != "none" or spec.get("center")
+        ):
+            raise ValueError(f"Real MXFP4 {role} requires floor/das/das-opt/naive, nearest, no transform or centering")
         result[role] = spec
     source = config.get("backward_requant_from", "raw")
     if source not in {"raw", "quantized"}:
@@ -389,6 +406,16 @@ def paired_gemm(a, b, config, role, *, step=0, layer_id="", signs=None, transfor
         raise ValueError("GEMM contraction dimensions differ")
     adtype, bdtype = a.dtype, b.dtype
     dtype = compute_dtype or adtype
+    if config.get("backend") == "real":
+        if return_operands:
+            raise ValueError("Packed MXFP4 does not return dequantized operands")
+        if dtype != torch.bfloat16:
+            raise TypeError("Real MXFP4 requires BF16 compute or BF16 autocast")
+        if not spec["enabled"]:
+            return F.linear(a.to(dtype), b.to(dtype), bias.to(dtype) if bias is not None else None)
+        from .ops.halfs.mxfp4_real import mxfp4_linear
+
+        return mxfp4_linear(a, b, spec["scale_rule"], bias)
     k = a.shape[-1]
     # The custom backward handles gradients itself. Ordinary autograd still needs STE.
     native_qdq = (
@@ -483,6 +510,8 @@ class _BackwardQuantizedLinear(torch.autograd.Function):
                 # in FP32, then cast operands for the autocast GEMM.
                 qx, qw = owner.act_quantizer(input).to(dtype), owner.weight_quantizer(weight).to(dtype)
                 y = F.linear(qx, qw, bias.to(dtype) if bias is not None else None)
+            elif owner.quant_config.get("backend") == "real":
+                y = paired_gemm(input, weight, owner.quant_config, "fwd", compute_dtype=dtype, bias=bias)
             else:
                 y, qx, qw = paired_gemm(input, weight, owner.quant_config, "fwd", step=step, layer_id=owner.layer_id, compute_dtype=dtype, return_operands=True, bias=bias)
             if owner.quant_config["backward_requant_from"] == "quantized":
@@ -528,6 +557,13 @@ class QATLinear(nn.Linear):
     def forward(self, input):
         if not self.quantization_enabled:
             return F.linear(input, self.weight, self.bias)
+        if self.quant_config.get("backend") == "real":
+            # Deterministic rounding needs no replay identity. DMD rollout
+            # forwards can also skip autograd setup and operand retention.
+            if torch.is_grad_enabled():
+                return _BackwardQuantizedLinear.apply(input, self.weight, self.bias, self, None)
+            dtype = torch.get_autocast_dtype(input.device.type) if torch.is_autocast_enabled(input.device.type) else input.dtype
+            return paired_gemm(input, self.weight, self.quant_config, "fwd", compute_dtype=dtype, bias=self.bias)
         identity = _QUANTIZATION_CALL.get()
         replay = _QUANTIZATION_REPLAY.get()
         graph_task = torch._C._current_graph_task_id()

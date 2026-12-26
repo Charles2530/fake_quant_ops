@@ -97,16 +97,43 @@ __device__ __forceinline__ auto block_score(const float (&z)[ELEMENTS], unsigned
   return diff;
 }
 
-template <typename T, ScaleRule MODE>
-__global__ void quantize_fp(const T* __restrict__ x, T* __restrict__ y, int64_t n, int* scales) {
-  const int64_t vector = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int64_t first = vector * ELEMENTS;
-  if (first >= n) return;
+// E2M1x8 conversion and 128x4 scale layout adapted from fouroversix
+// (utils.h, fp4_quant_kernel.h). See halfs/mxfp4_real.cu for revision and MIT license.
+template <typename T>
+__device__ __forceinline__ void store_fp4(void* data, void* scales, int cols, int64_t vector,
+                                          const float (&z)[ELEMENTS], int shift, int exponent) {
+  if (vector % LANES == 0) {
+    const int64_t block = vector / LANES;
+    const int row = block / cols, col = block % cols;
+    const int64_t tile = int64_t(row / 128) * (cols / 4) + col / 4;
+    const int offset = (row % 32) * 16 + (row % 128 / 32) * 4 + col % 4;
+    static_cast<uint8_t*>(scales)[tile * 512 + offset] = exponent + 127;
+  }
+  // Pre-round to preserve the training policy's midpoint ties away from zero.
+  float q[ELEMENTS];
+  const float adjust = shift == 2 ? .25f : (shift ? .5f : 1.f);
+  #pragma unroll
+  for (int j = 0; j < ELEMENTS; ++j) q[j] = native_code<T>(z[j] * adjust);
+  uint32_t out;
+  asm volatile(
+      "{\n"
+      ".reg .b8 byte0, byte1, byte2, byte3;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 byte1, %4, %3;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 byte2, %6, %5;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 byte3, %8, %7;\n"
+      "mov.b32 %0, {byte0, byte1, byte2, byte3};\n"
+      "}" : "=r"(out) : "f"(q[0]), "f"(q[1]), "f"(q[2]), "f"(q[3]),
+                        "f"(q[4]), "f"(q[5]), "f"(q[6]), "f"(q[7]));
+  static_cast<uint32_t*>(data)[vector] = out;
+}
 
+template <typename T, ScaleRule MODE, bool Packed>
+__device__ __forceinline__ void encode(const Pack<T>& input, T* y, int64_t vector, int* scales, int cols) {
+  const int64_t first = vector * ELEMENTS;
   const unsigned mask = ((1u << LANES) - 1) << (threadIdx.x & (32 - LANES));
   const int64_t block = vector / LANES;
   const bool leader = (threadIdx.x % LANES) == 0;
-  const Pack<T> input = load_pack(x + first);
   Pack<T> output;
   float values[ELEMENTS];
   // Unsigned IEEE magnitudes order Inf and NaN above every finite input.
@@ -122,10 +149,15 @@ __global__ void quantize_fp(const T* __restrict__ x, T* __restrict__ y, int64_t 
     peak_bits = max(peak_bits, __shfl_xor_sync(mask, peak_bits, d, LANES));
   }
   if (peak_bits >= 0x7f800000u) {
-    #pragma unroll
-    for (int j = 0; j < ELEMENTS; ++j) output.values[j] = T(NAN);
-    store_pack(y + first, output);
-    if (scales && leader) scales[block] = 128;
+    if constexpr (Packed) {
+      const float zeros[ELEMENTS] = {};
+      store_fp4<T>(y, scales, cols, vector, zeros, 0, 128);
+    } else {
+      #pragma unroll
+      for (int j = 0; j < ELEMENTS; ++j) output.values[j] = T(NAN);
+      store_pack(y + first, output);
+      if (scales && leader) scales[block] = 128;
+    }
     return;
   }
 
@@ -214,8 +246,21 @@ __global__ void quantize_fp(const T* __restrict__ x, T* __restrict__ y, int64_t 
       output.values[j] = T(__fmul_rn(code, selected));
     }
   }
-  store_pack(y + first, output);
-  if (scales && leader) scales[block] = peak == 0.f ? 0 : e + shift;
+  const int exponent = peak == 0.f ? 0 : e + shift;
+  if constexpr (Packed) {
+    store_fp4<T>(y, scales, cols, vector, z, shift, exponent);
+  } else {
+    store_pack(y + first, output);
+    if (scales && leader) scales[block] = exponent;
+  }
+}
+
+#ifndef MXFP4_PACK
+template <typename T, ScaleRule MODE>
+__global__ void quantize_fp(const T* x, T* y, int64_t n, int* scales) {
+  const int64_t vector = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (vector * ELEMENTS < n)
+    encode<T, MODE, false>(load_pack(x + vector * ELEMENTS), y, vector, scales, 0);
 }
 
 template <typename T>
@@ -249,3 +294,71 @@ extern "C" int mxfp4_fp_qdq(const void* x, void* y, int64_t n, int mode, int dty
   if (dtype == 2) return invoke<__half>(x, y, n, mode, stream, scales);
   return cudaErrorInvalidValue;
 }
+
+#else
+// One CTA encodes a 32x32 tile. For DGRAD and WGRAD, read the
+// transposed operand in storage order and exchange axes in shared memory.
+template <typename T, ScaleRule MODE, bool Transposed>
+__global__ void pack_tile(const T* x, T* y, int* scales, int rows, int k, int cols) {
+  const int row0 = (blockIdx.x / cols) * 32;
+  const int col0 = (blockIdx.x % cols) * 32;
+  const int row = row0 + threadIdx.x / LANES;
+  const int offset = (threadIdx.x % LANES) * ELEMENTS;
+  const int col = col0 + offset;
+  Pack<T> input;
+  if constexpr (Transposed) {
+    __shared__ float tile[32][33];
+    const int lane = threadIdx.x % 32;
+    #pragma unroll
+    for (int j = 0; j < 32; j += 4) {
+      const int i = j + threadIdx.x / 32;
+      tile[i][lane] = row0 + lane < rows && col0 + i < k
+                      ? float(x[int64_t(col0 + i) * rows + row0 + lane]) : 0.f;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < ELEMENTS; ++j)
+      input.values[j] = T(tile[offset + j][threadIdx.x / LANES]);
+  } else if (row < rows && col + ELEMENTS <= k) {
+    input = load_pack(x + int64_t(row) * k + col);
+  } else {
+    #pragma unroll
+    for (int j = 0; j < ELEMENTS; ++j)
+      input.values[j] = row < rows && col + j < k ? x[int64_t(row) * k + col + j] : T(0.f);
+  }
+  const int64_t vector = int64_t(row) * cols * LANES + col / ELEMENTS;
+  encode<T, MODE, true>(input, y, vector, scales, cols);
+}
+
+template <typename T, ScaleRule MODE>
+int launch_pack(const void* src, void* dst, int* scales, int rows, int k, bool transpose, cudaStream_t stream) {
+  const int cols = ((k + 127) / 128) * 4;
+  const int tiles = ((rows + 127) / 128) * 4 * cols;
+  auto x = static_cast<const T*>(src);
+  auto y = static_cast<T*>(dst);
+  if (transpose)
+    pack_tile<T, MODE, true><<<tiles, 128, 0, stream>>>(x, y, scales, rows, k, cols);
+  else
+    pack_tile<T, MODE, false><<<tiles, 128, 0, stream>>>(x, y, scales, rows, k, cols);
+  return cudaGetLastError();
+}
+}  // namespace
+
+extern "C" int mxfp4_pack(const void* x, void* y, int* scales, int rows, int k,
+                          int mode, int dtype, bool transpose, cudaStream_t stream) {
+  auto dispatch = [&](auto type) {
+    using T = decltype(type);
+    switch (mode) {
+      case OCP_FLOOR: return launch_pack<T, OCP_FLOOR>(x, y, scales, rows, k, transpose, stream);
+      case DAS: return launch_pack<T, DAS>(x, y, scales, rows, k, transpose, stream);
+      case DAS_OPT: return launch_pack<T, DAS_OPT>(x, y, scales, rows, k, transpose, stream);
+      case DIRECT_MSE: return launch_pack<T, DIRECT_MSE>(x, y, scales, rows, k, transpose, stream);
+      default: return int(cudaErrorInvalidValue);
+    }
+  };
+  if (dtype == 0) return dispatch(float{});
+  if (dtype == 1) return dispatch(__nv_bfloat16{});
+  if (dtype == 2) return dispatch(__half{});
+  return cudaErrorInvalidValue;
+}
+#endif

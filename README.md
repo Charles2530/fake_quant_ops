@@ -1,8 +1,44 @@
 # Fake Quantization Operations
 
-一个高性能的深度学习量化操作库，支持多种量化格式（MXFP、HiFP等），提供CPU、GPU和NPU加速实现。
+支持 MXFP、HiFP 等格式的量化算子库，提供 CPU、GPU 和 NPU 实现。MXFP4 B32 训练支持伪量化和 SM120 上的真实 FP4 矩阵乘法。
 
 ## MXFP4 QAT policies
+
+### Half-S packed MXFP4 training
+
+`QATLinear` and `replace_blocks_linear` use `backend: fake` (QDQ) by default. To use the packed backend in LightX2V, set the following fields in the existing training config.
+
+```yaml
+quant:
+  format: mxfp4
+  backend: real
+  block_size: 32
+  fwd: {scale_rule: das-opt}
+  dgrad: {scale_rule: das-opt}
+  wgrad: {scale_rule: das-opt}
+```
+
+Half-S OLMo builds its projection policy in `halfs_fake`. Use the shared library's backend override for that entry point. Half-S reserves `halfs_real` for FP8.
+
+```bash
+NPROC_PER_NODE=2 FAKE_QUANT_OPS_MXFP4_BACKEND=real bash examples/OLMo/scripts/run_halfs_fake.sh 1B das-opt
+```
+
+An explicit `backend` takes precedence. Set the same override on resume when using an environment-selected backend. The real path supports `floor` (OCP), `das`, `das-opt` and `naive` (MSE), nearest rounding, raw backward operands, and uncentered B32 blocks without transforms. Use BF16 compute or BF16 autocast on SM120. Each enabled GEMM consumes packed E2M1 and interleaved E8M0 scales. Bias is added after BF16 output rounding.
+
+For a matched accumulation check, set `torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False` in both benchmark processes. BF16 GEMM can otherwise round partial sums on long contraction axes. The library leaves that process-wide PyTorch setting to the caller.
+
+The first real forward builds the [Half-S kernels](quant/ops/halfs/) with nvcc and CUTLASS. The tested stack is PyTorch 2.11, CUDA 12.8 and CUTLASS 4.8.0 on RTX 5090. Set `CUTLASS_PATH` to the checkout containing `include/cutlass/version.h` if CUTLASS is outside the parent project's sibling `cutlass/` directory. Ranks sharing the same PyTorch extension cache compile each library once. Set `TORCH_EXTENSIONS_DIR` to choose the cache location.
+
+Run the QDQ and packed operator checks from the root of this repository.
+
+```bash
+python -m unittest -v quant.ops.test_mxfp4_das quant.ops.test_mxfp4_real
+```
+
+The SM120 GEMM and packing layout are adapted from [fouroversix](https://github.com/mit-han-lab/fouroversix/tree/dadfad6901d473a734fe71e0b082e70ee993e23a). Scale selection and midpoint rounding follow the shared QDQ implementation.
+
+### Scale rules
 
 `quant.qat.QATLinear` accepts per-GEMM policies. The default `scale_rule="floor"` and `rounding="nearest"` retain the existing OCP E2M1 B32/E8M0 fake-quant path and its project rounding and exponent bounds. These are BF16/FP16/FP32 fake-quant tensors used by the caller's GEMM, not packed FP4 operands.
 
