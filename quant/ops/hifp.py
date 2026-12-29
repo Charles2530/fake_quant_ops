@@ -1,11 +1,10 @@
-import numpy as np
-import sys
-import os
-sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from fake_quant_ops.quant.ops.qtype import QType
-from torch import Tensor
 import torch
+from torch import Tensor
 from torch.autograd import Function
+
+from .qtype import QType
+
+
 @torch.no_grad()
 def quant_hif8_core(x: Tensor, Q: QType=None, qdim: int=-1) -> Tensor:
     max_value = (2**15)*0.95

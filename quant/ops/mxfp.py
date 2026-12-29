@@ -1,10 +1,7 @@
+from enum import Enum
+
 import torch
-from enum import Enum, IntEnum
-import numpy as np
-import math
-import sys
-import os
-sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from torch.autograd import Function
 
 FP32_EXPONENT_BIAS = 127
 FP32_MIN_NORMAL = 2 ** (-FP32_EXPONENT_BIAS + 1)
@@ -400,8 +397,7 @@ def _quantize_mx(
         A_q = _undo_reshape_to_blocks(A_q, padded_shape, orig_shape, axes)
 
     return A_q.to(A.dtype)
-import torch
-from torch.autograd import Function
+
 
 class MXFPMatMul(Function):
     @staticmethod
@@ -457,7 +453,7 @@ def _get_kappa(elem_format: str, distribution: str='gaussian',miu:float=0.0,gamm
     # if elem_format == 'fp4_e2m1' and distribution == 'gaussian':
     #     kappa = 0.020974709594546316
     # else:
-    from quant.ops.utils import _calculate_kappa
+    from .utils import _calculate_kappa
     kappa = _calculate_kappa(elem_format, distribution, miu, gamma)
     return kappa
 

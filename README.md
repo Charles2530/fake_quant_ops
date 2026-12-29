@@ -4,7 +4,22 @@
 
 ## MXFP4 QAT policies
 
-### Half-S packed MXFP4 training
+Use `from quant.qat import ...` in this checkout or `from fake_quant_ops.quant.qat import ...` in a parent project. Initialize the submodule with `git submodule update --init fake_quant_ops`.
+
+`mxfp4_policy(method)` and `quant: {format: mxfp4, block_size: 32, method: das-opt}` select the same per-GEMM policy for Half-S and LightX2V. Choose one method or specify the individual GEMM roles.
+
+| Method | FWD / DGRAD | WGRAD |
+| --- | --- | --- |
+| `ocp` | floor | floor |
+| `das` | das | das |
+| `das-opt` | das-opt | das-opt |
+| `mse` | naive | naive |
+| `uos` | floor | uos + uos_rne |
+| `ef-uos` | floor | uos + ef_uos |
+
+`QATLinear` quantizes both GEMM operands. Half-S Dolma uses `quantize_mxfp4_activation(x, scale_rule="das-opt")` on projection inputs and their gradients. Set `backward_quantize=False` for an identity gradient. The activation path keeps the original Linear weights and supports legacy B16 groups.
+
+### Packed MXFP4 training
 
 `QATLinear` and `replace_blocks_linear` use `backend: fake` (QDQ) by default. To use the packed backend in LightX2V, set the following fields in the existing training config.
 
@@ -33,7 +48,7 @@ The first real forward builds the [Half-S kernels](quant/ops/halfs/) with nvcc a
 Run the QDQ and packed operator checks from the root of this repository.
 
 ```bash
-python -m unittest -v quant.ops.test_mxfp4_das quant.ops.test_mxfp4_real
+python -m unittest -v quant.test_qat quant.ops.test_mxfp4_das quant.ops.test_mxfp4_real
 ```
 
 The SM120 GEMM and packing layout are adapted from [fouroversix](https://github.com/mit-han-lab/fouroversix/tree/dadfad6901d473a734fe71e0b082e70ee993e23a). Scale selection and midpoint rounding follow the shared QDQ implementation.
@@ -115,7 +130,7 @@ For the separate EF-UOS experiment, set only `wgrad` to `{"scale_rule": "uos", "
 
 ```bash
 # 克隆仓库
-git clone https://github.com/yourusername/fake_quant_ops.git
+git clone https://github.com/Charles2530/fake_quant_ops.git
 cd fake_quant_ops
 
 # 安装依赖
@@ -141,9 +156,9 @@ cd utils/quant_cy_npu
 
 ```python
 import torch
-from quant.mxfp import _quantize_mx, mxfp_matmul
-from quant.hifp import quant_hif8, hifp_matmul
-from quant.qtype import QType
+from quant.ops.mxfp import _quantize_mx, mxfp_matmul
+from quant.ops.hifp import quant_hif8, hifp_matmul
+from quant.ops.qtype import QType
 
 # 创建测试张量
 x = torch.randn(1024, 1024).cuda()
@@ -170,8 +185,8 @@ print(f"HiF8 shape: {x_hif8.shape}")
 
 ```python
 import torch
-from quant.mxfp import mxfp_matmul
-from quant.hifp import hifp_matmul
+from quant.ops.mxfp import mxfp_matmul
+from quant.ops.hifp import hifp_matmul
 
 # 创建输入矩阵
 A = torch.randn(1024, 1024).cuda()
@@ -194,7 +209,7 @@ print(f"FP32 vs HiF8 MSE: {torch.mean((C_fp32 - C_hif8) ** 2).item():.6f}")
 ### 1. 使用QType定义量化类型
 
 ```python
-from quant.qtype import QType
+from quant.ops.qtype import QType
 
 # 定义MXFP4量化类型
 qtype_mxfp4 = QType('mxfp4')  # 等价于 e2m1k8b32c
@@ -215,7 +230,7 @@ qtype_with_dim = QType('hif8').dim(-1)  # 在最后一个维度量化
 ### 2. QKV量化（用于Transformer）
 
 ```python
-from quant.mxfp import quant_dequant_qkv
+from quant.operators import quant_dequant_qkv
 
 # 假设q, k, v是Transformer的query, key, value张量
 q = torch.randn(32, 128, 1024).cuda()
@@ -223,23 +238,23 @@ k = torch.randn(32, 128, 1024).cuda()
 v = torch.randn(32, 128, 1024).cuda()
 
 # 量化QKV（保持梯度）
-q_q, k_q, v_q = quant_dequant_qkv(q, k, v, elem_format='fp8_e4m3')
+q_q, k_q, v_q = quant_dequant_qkv(q, k, v, forward_format='mxfp8_e4m3')
 ```
 
 ### 3. 通用张量量化
 
 ```python
-from quant.mxfp import quant_dequant_tensor
+from quant.operators import quant_dequant_tensor_with_backward
 
 x = torch.randn(1024, 1024).cuda()
-x_quantized = quant_dequant_tensor(x, elem_format='fp8_e5m2')
+x_quantized = quant_dequant_tensor_with_backward(x, forward_format='mxfp8_e5m2')
 ```
 
 ### 4. 批量矩阵乘法（BAddBmm）
 
 ```python
-from quant.mxfp import mxfp_baddbmm
-from quant.hifp import hifp_baddbmm
+from quant.operators import quant_baddbmm
+from quant.ops.hifp import hifp_baddbmm
 
 # 批量矩阵乘法
 batch1 = torch.randn(10, 1024, 512).cuda()
@@ -247,12 +262,7 @@ batch2 = torch.randn(10, 512, 1024).cuda()
 input_tensor = torch.randn(10, 1024, 1024).cuda()
 
 # MXFP8批量矩阵乘法
-output_mxfp = mxfp_baddbmm(
-    input_tensor, batch1, batch2,
-    beta=1.0, alpha=1.0,
-    elem_format='fp8_e4m3',
-    block_size=32
-)
+output_mxfp = quant_baddbmm(input_tensor, batch1, batch2, forward_format='mxfp8_e4m3')
 
 # HiF8批量矩阵乘法
 output_hif = hifp_baddbmm(input_tensor, batch1, batch2, beta=1.0, alpha=1.0)
@@ -262,8 +272,8 @@ output_hif = hifp_baddbmm(input_tensor, batch1, batch2, beta=1.0, alpha=1.0)
 
 ```python
 import torch
-from quant.mxfp import _quantize_mx
-from quant.hifp import quant_hif8
+from quant.ops.mxfp import _quantize_mx
+from quant.ops.hifp import quant_hif8
 
 x = torch.randn(1024, 1024).cuda()
 
@@ -292,9 +302,9 @@ print(f"HiF8  - MSE: {mse_hif8.item():.6f}, Max Error: {max_err_hif8.item():.6f}
 fake_quant_ops/
 ├── quant/                    # 基础量化实现
 │   ├── __init__.py
-│   ├── qtype.py             # 量化类型定义
-│   ├── mxfp.py              # MXFP量化实现
-│   └── hifp.py              # HiFP量化实现
+│   ├── qat.py               # QAT 策略、激活和 Linear
+│   ├── operators.py         # 兼容旧版张量和 QKV 接口
+│   └── ops/                 # MXFP、HiFP、NVFP 和原生内核
 │
 ├── quant_npu/               # NPU相关量化实现
 │   ├── __init__.py
@@ -348,7 +358,7 @@ MXFP量化核心函数。
 
 MXFP矩阵乘法，支持自动求导。
 
-#### `mxfp_baddbmm(input, batch1, batch2, beta=1.0, alpha=1.0, elem_format='fp8_e5m2', block_size=32)`
+#### `quant_baddbmm(input, batch1, batch2, beta=1.0, alpha=1.0, forward_format='mxfp8_e4m3')`
 
 MXFP批量矩阵乘法。
 
@@ -451,8 +461,7 @@ cd utils/quant_cy_npu
 
 如有问题或建议，请通过以下方式联系：
 
-- 提交 Issue: [GitHub Issues](https://github.com/yourusername/fake_quant_ops/issues)
-- 发送邮件: your.email@example.com
+- 提交 Issue: [GitHub Issues](https://github.com/Charles2530/fake_quant_ops/issues)
 
 ---
 

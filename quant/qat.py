@@ -12,7 +12,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .ops.mxfp4_das import _qdq_nearest, quantize_mxfp4_cuda, quantize_mxfp4_python
+from .ops.mxfp4_das import _MODES as _B32_RULES
+from .ops.mxfp4_das import _DTYPES, _qdq_nearest, quantize_mxfp4_cuda, quantize_mxfp4_python
 
 
 class _Registry(dict):
@@ -94,7 +95,22 @@ class MXFP4AutoFakeQuantizer(MXFP4FakeQuantizer):
 
 QUANTIZER_REGISTER["mxfp4_b16"] = MXFP4FakeQuantizer
 _FORMATS = {"mxfp4": 32, "mxfp4_auto": 32, "mxfp4_b16": 16, "nvfp4": 16, "int4": 32}
-_RULES = {"floor", "floor_plus1", "uos", "oas", "mse_search", "das", "das-opt", "naive"}
+_RULES = set(_B32_RULES) | {"floor_plus1", "uos", "oas", "mse_search"}
+
+
+def mxfp4_policy(method: str, backward_quantize: bool = True) -> dict:
+    """Build a B32 policy. Disabled backward roles multiply the raw operands."""
+    rules = {"ocp": "floor", "mse": "naive", "das": "das", "das-opt": "das-opt", "uos": "floor", "ef-uos": "floor"}
+    if not isinstance(method, str) or method not in rules:
+        raise ValueError(f"Unknown MXFP4 method {method!r}. Choose from {tuple(rules)}")
+    policy = {"format": "mxfp4", "block_size": 32, "backward_requant_from": "raw"}
+    for role in ("fwd", "dgrad", "wgrad"):
+        policy[role] = {"scale_rule": rules[method]} if role == "fwd" or backward_quantize else {"enabled": False}
+    if method in ("uos", "ef-uos"):
+        if not backward_quantize:
+            raise ValueError(f"{method} requires backward_quantize=true for WGRAD")
+        policy["wgrad"] = {"scale_rule": "uos", "rounding": "ef_uos" if method == "ef-uos" else "uos_rne"}
+    return policy
 
 
 def normalize_quant_config(config):
@@ -108,6 +124,13 @@ def normalize_quant_config(config):
     if not isinstance(config, Mapping):
         raise ValueError("quant must be a mapping")
     config = copy.deepcopy(dict(config))
+    if "method" in config:
+        if config.get("format") != "mxfp4" or {"fwd", "dgrad", "wgrad", "operand_specs"} & config.keys():
+            raise ValueError("quant.method requires MXFP4 without explicit GEMM or operand policies")
+        method = config.pop("method")
+        if method in ("uos", "ef-uos") and not config.get("quantize_backward", True):
+            raise ValueError(f"{method} requires quantize_backward=true")
+        config = {**mxfp4_policy(method), **config}
     common = {"backward_requant_from", "seed", "layer_overrides"}
     legacy_specs = None
     validate_specs = "operand_specs" in config
@@ -213,7 +236,7 @@ def normalize_quant_config(config):
         if fmt in {"int4", "nvfp4"} and (spec["scale_rule"] != "floor" or spec["rounding"] != "nearest"):
             raise ValueError("INT4/NVFP4 currently support only their legacy nearest scale rule")
         if backend == "real" and spec["enabled"] and (
-            spec["scale_rule"] not in {"floor", "das", "das-opt", "naive"}
+            spec["scale_rule"] not in _B32_RULES
             or spec["rounding"] != "nearest" or spec["transform"] != "none" or spec.get("center")
         ):
             raise ValueError(f"Real MXFP4 {role} requires floor/das/das-opt/naive, nearest, no transform or centering")
@@ -341,15 +364,12 @@ def quantize_mxfp4(x, block_size=32, scale_rule="floor", rounding="nearest", *, 
     """
     if block_size not in (16, 32) or scale_rule not in _RULES | {"legacy_auto"} or rounding not in {"nearest", "stochastic"}:
         raise ValueError("Invalid MXFP4 quantization policy")
-    if scale_rule in {"das", "das-opt", "naive"}:
-        if block_size != 32 or rounding != "nearest":
+    if scale_rule in _B32_RULES and (scale_rule != "floor" or x.dtype in _DTYPES or x.is_cuda):
+        if block_size == 32 and rounding == "nearest":
+            qdq = quantize_mxfp4_cuda if x.is_cuda else quantize_mxfp4_python
+            return qdq(x, scale_rule=scale_rule, return_scale=return_scale)
+        if scale_rule != "floor":
             raise ValueError(f"{scale_rule} requires MXFP4 B32 nearest rounding")
-        qdq = quantize_mxfp4_cuda if x.is_cuda else quantize_mxfp4_python
-        return qdq(x, scale_rule=scale_rule, return_scale=return_scale)
-    if scale_rule == "floor" and block_size == 32 and rounding == "nearest" and x.is_cuda:
-        # Keep the OCP scale rule, but use the same fused native kernel as DAS.
-        # CPU, B16 and non-nearest reference paths retain the existing semantics.
-        return quantize_mxfp4_cuda(x, scale_rule="floor", return_scale=return_scale)
     shape, dtype = x.shape, x.dtype
     pad = -shape[-1] % block_size
     blocks = F.pad(x.detach().float(), (0, pad)).reshape(-1, block_size)
@@ -384,6 +404,38 @@ def quantize_mxfp4(x, block_size=32, scale_rule="floor", rounding="nearest", *, 
         result = torch.where(u < (a - lo) / (hi - lo), hi, lo) * blocks.sign() * scale
     result = result.reshape(*shape[:-1], shape[-1] + pad)[..., :shape[-1]].to(dtype)
     return (result, scale.reshape(*shape[:-1], -1)) if return_scale else result
+
+
+def _activation_qdq(x, block_size, scale_rule):
+    if block_size == 16:
+        # Present each legacy B16 group as a separate zero-padded B32 row.
+        width = x.shape[-1]
+        rows = F.pad(x, (0, -width % 16)) if width % 16 else x
+        q = quantize_mxfp4(rows.unflatten(-1, (rows.shape[-1] // 16, 16)), scale_rule=scale_rule)
+        q = q.flatten(-2)[..., :width]
+    else:
+        q = quantize_mxfp4(x, block_size, scale_rule)
+    # Keep the original STE arithmetic, including BF16 rounding.
+    return x + (q - x.detach())
+
+
+class _MXFP4Activation(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, block_size, scale_rule):
+        ctx.block_size = block_size
+        ctx.scale_rule = scale_rule
+        return _activation_qdq(x, block_size, scale_rule)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return _activation_qdq(grad, ctx.block_size, ctx.scale_rule), None, None
+
+
+def quantize_mxfp4_activation(x, *, block_size=32, scale_rule="floor", backward_quantize=True):
+    """Quantize the last axis of X and optionally dX, leaving the Linear weights intact."""
+    if backward_quantize:
+        return _MXFP4Activation.apply(x, block_size, scale_rule)
+    return _activation_qdq(x, block_size, scale_rule)
 
 
 def hadamard(size, device="cpu"):
@@ -422,7 +474,7 @@ def paired_gemm(a, b, config, role, *, step=0, layer_id="", signs=None, transfor
         a.is_cuda and b.is_cuda and not torch.is_grad_enabled()
         and config["format"] == "mxfp4" and config["block_size"] == 32
         and spec["enabled"] and spec["rounding"] == "nearest"
-        and spec["scale_rule"] in {"floor", "das", "das-opt", "naive"}
+        and spec["scale_rule"] in _B32_RULES
         and spec["transform"] == "none" and not spec.get("center")
         and adtype in (torch.bfloat16, torch.float32) and bdtype in (torch.bfloat16, torch.float32)
     )
@@ -614,9 +666,9 @@ def replace_blocks_linear(model, quant_config, block_paths=None):
                 raise ValueError(f"{name} already has a different QAT configuration")
         elif isinstance(module, nn.Linear):
             parent_name, _, child_name = name.rpartition(".")
-            replacements.append((model.get_submodule(parent_name), child_name, module, name))
-    for parent, child, linear, name in replacements:
-        setattr(parent, child, QATLinear(linear, config, name))
+            replacements.append((model.get_submodule(parent_name), child_name, QATLinear(module, config, name)))
+    for parent, child, linear in replacements:
+        setattr(parent, child, linear)
     return len(replacements)
 
 
